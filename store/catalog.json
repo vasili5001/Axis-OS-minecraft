@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "apps": [
+    {
+      "id": "hello",
+      "name": "Hello Axis",
+      "description": "Simple greeting demo app for Axis OS",
+      "category": "utilities",
+      "source": "store/apps/hello.lua"
+    },
+    {
+      "id": "sysinfo",
+      "name": "System Info",
+      "description": "Shows computer ID, game time and loaded modules",
+      "category": "system",
+      "source": "store/apps/sysinfo.lua"
+    },
+    {
+      "id": "guess",
+      "name": "Guess Number",
+      "description": "Small interactive number guessing demo",
+      "category": "games",
+      "source": "store/apps/guess.lua"
+    }
+  ]
+}
