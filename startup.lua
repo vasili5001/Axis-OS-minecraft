@@ -23,6 +23,25 @@ end
 -- 0. Базовая конфигурация /axis/config.cfg читается в самом начале (до boot screen)
 Config = assert(loadAxisModule("config"), "Missing axis/config.lua")
 Boot   = assert(loadAxisModule("boot"),   "Missing axis/boot.lua")
+-- Redstone Persistence: загрузка и мгновенное восстановление выходов редстоуна в самом
+-- начале загрузки (до тяжёлой инициализации приложений, без задержки сплеша).
+RedstoneState = loadAxisModule("core/redstone_state")
+redstoneBootSettings = nil
+if type(RedstoneState) == "table" then
+    pcall(function() RedstoneState.installHooks() end)
+    local okRsRestore, rsSettings = pcall(function() return RedstoneState.restore() end)
+    if okRsRestore and type(rsSettings) == "table" then redstoneBootSettings = rsSettings end
+    pcall(function() RedstoneState.installPowerHooks(os) end)
+end
+-- Безопасный ASCII-вывод для termBackend/Pocket: кириллица -> транслит, Unicode -> ASCII.
+-- GPU-режим выводит настоящую кириллицу через свой шрифт и этот хелпер не использует.
+TermText = loadAxisModule("core/term_text")
+function termSafe(s)
+    if type(TermText) == "table" and type(TermText.safe) == "function" then
+        return TermText.safe(tostring(s or ""))
+    end
+    return tostring(s or "")
+end
 TextInput = assert(loadAxisModule("ui/textinput"), "Missing axis/ui/textinput.lua")
 bootCfg, bootCfgExisted = Config.load()
 
@@ -42,7 +61,13 @@ Inputs = assert(loadAxisModule("input"), "Missing axis/input.lua")
 Icons = assert(loadAxisModule("icons"), "Missing axis/icons.lua")
 PrintService = assert(loadAxisModule("printservice"), "Missing axis/printservice.lua")
 AudioApp = assert(loadAxisModule("audioapp"), "Missing axis/audioapp.lua")
+Asksis = loadAxisModule("apps/asksis")
 RunWin = assert(loadAxisModule("runwin"), "Missing axis/runwin.lua")
+ChessCore = loadAxisModule("chess_core")
+ChessEngine = loadAxisModule("chess_engine")
+ChessPGN = loadAxisModule("chess_pgn")
+Chess = loadAxisModule("chess")
+Axion = loadAxisModule("axion")
 
 function doPrintPhotoCraft(opts)
     if type(PrintService) ~= "table" then return false, "Print service unavailable" end
@@ -152,6 +177,7 @@ end
 
 function createTermGpuBridge()
     isTermBridge = true
+    local tsafe = (type(termSafe) == "function") and termSafe or function(s) return tostring(s or "") end
     local CELL_W, CELL_H = 6, 9
     local tw, thTerm = term.getSize()
     blocksW = math.max(1, math.floor(tw / 17))
@@ -352,7 +378,7 @@ function createTermGpuBridge()
         local tx = math.floor(x / CELL_W + 0.5) + 1
         local ty = math.floor(y / CELL_H + 0.5) + 1
         if ty < 1 or ty > thTerm then return end
-        local chars = utf8Chars(txt)
+        local chars = utf8Chars(tsafe(txt))
         for idx, ch in ipairs(chars) do
             local col = tx + idx - 1
             if col >= 1 and col <= tw then
@@ -388,7 +414,9 @@ function createTermGpuBridge()
 
     function bridge.termSet(x, y, ch, fg, bg)
         if x >= 1 and x <= tw and y >= 1 and y <= thTerm then
-            local c = utf8Chars(ch)[1] or " "
+            local safe = tsafe(ch)
+            local c = safe:sub(1, 1)
+            if c == "" then c = " " end
             bufCh[y][x] = termChar(c)
             if fg then bufFg[y][x] = fg end
             if bg then bufBg[y][x] = bg end
@@ -397,7 +425,7 @@ function createTermGpuBridge()
 
     function bridge.termWrite(x, y, text, fg, bg)
         if y < 1 or y > thTerm then return end
-        local chars = utf8Chars(text)
+        local chars = utf8Chars(tsafe(text))
         for i, ch in ipairs(chars) do
             local tx = x + i - 1
             if tx >= 1 and tx <= tw then
@@ -411,10 +439,11 @@ function createTermGpuBridge()
     function bridge.updateDisplay()
         for y = 1, thTerm do
             term.setCursorPos(1, y)
+            local rowText = tsafe(table.concat(bufCh[y]))
             if term.blit then
-                pcall(term.blit, table.concat(bufCh[y]), table.concat(bufFg[y]), table.concat(bufBg[y]))
+                pcall(term.blit, rowText, table.concat(bufFg[y]), table.concat(bufBg[y]))
             else
-                term.write(table.concat(bufCh[y]))
+                term.write(rowText)
             end
         end
     end
@@ -806,49 +835,103 @@ activeFont, fontHasCyrillic = Graphics.pickFont(fonts)
 pcall(gpu.enableMouseEvents, disp, true)
 pcall(gpu.enableDeltaMode, disp, true)
 
--- 2.1 Boot Screen: логотип Axis и вращающаяся дуга в цвете темы из /axis/config.cfg.
--- Показывается до инициализации остальной ОС; после завершения — сразу рабочий стол.
+-- 2.1 Boot Screen: толстый шестиугольный загрузчик (гексагон) в цвете темы из /axis/config.cfg.
+-- Фон, тусклый шестиугольный трек и логотип </> рисуются один раз; на каждом кадре
+-- обновляется только контур. Движение — по os.epoch("utc") от bootStartMs:
+-- pStart = ((now - bootStartMs) / HEX_PERIOD_MS) % 1 (обход 6 граней ~1.4 с по часовой
+-- стрелке, яркая полоса 0.28 периметра). В ожидании — таймеры 0.05с (без sleep());
+-- между шагами инициализации вызывается tickBootSpinner(); после выхода из сплеша
+-- оставшийся таймер спиннера отменяется.
 bootThemeRGB = { 255, 80, 0 }
+local BOOT_SPLASH = { active = false, deferred = {}, timerId = nil }
 do
     local br, bg, bb = Config.hexToRgb(bootCfg and bootCfg.theme or "#FF5000")
     if type(br) == "number" and type(bg) == "number" and type(bb) == "number" then
         bootThemeRGB = { br, bg, bb }
     end
-    local function drawBootFrame(index, total)
-        local phase = (index - 1) / math.max(1, total)
-        pcall(Boot.draw, {
-            isTermBridge = isTermBridge,
-            gpu = gpu, disp = disp, W = W, H = H,
-            themeRGB = bootThemeRGB,
-            logo = Graphics.LOGO,
-            font = activeFont,
-            phase = phase,
-        })
-    end
-    local harnessEnv = (type(TEST) == "table")
-    local framesTotal = Boot.STEPS or 12
-    if harnessEnv and TEST.bootAnimate ~= true then framesTotal = 1 end
-    local deferred = {}
-    pcall(function()
-        for i = 1, framesTotal do
-            drawBootFrame(i, framesTotal)
-            if i < framesTotal and not harnessEnv then
-                local timerId = os.startTimer(0.045)
-                local guard = 0
-                while true do
-                    local ev = { os.pullEvent() }
-                    guard = guard + 1
-                    if ev[1] == "timer" and ev[2] == timerId then break end
-                    deferred[#deferred + 1] = ev
-                    if guard >= 16 then break end
-                end
-            end
-        end
-    end)
-    for _, ev in ipairs(deferred) do
+end
+function bootEpochMs()
+    local ok, v = pcall(function() return os.epoch("utc") end)
+    if ok and type(v) == "number" then return v end
+    return math.floor((type(os.clock) == "function" and os.clock() or 0) * 1000)
+end
+BOOT_SPLASH.startMs = bootEpochMs()
+BOOT_SPLASH.minShowMs = (type(Boot) == "table" and tonumber(Boot.MIN_SHOW_MS)) or 1250
+BOOT_SPLASH.harness = (type(TEST) == "table")
+BOOT_SPLASH.opts = {
+    isTermBridge = isTermBridge,
+    gpu = gpu, disp = disp, W = W, H = H,
+    themeRGB = bootThemeRGB,
+    logo = Graphics.LOGO,
+    font = activeFont,
+    bootStartMs = BOOT_SPLASH.startMs,
+}
+BOOT_SPLASH.active = true
+function tickBootSpinner()
+    if not BOOT_SPLASH.active then return false end
+    if type(Boot) ~= "table" or type(Boot.tick) ~= "function" then return false end
+    return Boot.tick(bootEpochMs())
+end
+function bootFlushDeferred()
+    local d = BOOT_SPLASH.deferred
+    BOOT_SPLASH.deferred = {}
+    for i = 1, #d do
+        local ev = d[i]
         pcall(os.queueEvent, ev[1], ev[2], ev[3], ev[4], ev[5], ev[6])
     end
 end
+function stopBootTimer()
+    if BOOT_SPLASH.timerId ~= nil then
+        pcall(os.cancelTimer, BOOT_SPLASH.timerId)
+        BOOT_SPLASH.timerId = nil
+    end
+end
+-- Неблокирующее ожидание конца сплеша (таймеры по 0.05с, без sleep()): шестиугольник
+-- движется, введённые события откладываются и возвращаются в очередь после загрузки.
+function bootFinishWait()
+    if not BOOT_SPLASH.active then return end
+    local animate = not (BOOT_SPLASH.harness and TEST.bootAnimate ~= true)
+    if animate and type(Boot) == "table" and type(Boot.isActive) == "function" and Boot.isActive() then
+        local deadline = BOOT_SPLASH.startMs + BOOT_SPLASH.minShowMs
+        local guard, aborted = 0, false
+        while not aborted and bootEpochMs() < deadline do
+            if BOOT_SPLASH.harness and guard >= 40 then break end
+            guard = guard + 1
+            local tid = os.startTimer(0.05)
+            BOOT_SPLASH.timerId = tid
+            local got = false
+            while not got and not aborted do
+                local r = { pcall(os.pullEvent) }
+                if not r[1] then
+                    aborted = true
+                    stopBootTimer()
+                    break
+                end
+                local evName = r[2]
+                if evName == "timer" and r[3] == tid then
+                    BOOT_SPLASH.timerId = nil
+                    got = true
+                elseif evName == "terminate" or evName == "shutdown" then
+                    BOOT_SPLASH.deferred[#BOOT_SPLASH.deferred + 1] = { evName, r[3], r[4], r[5], r[6] }
+                    aborted = true
+                    stopBootTimer()
+                    break
+                elseif evName == "timer" then
+                    BOOT_SPLASH.deferred[#BOOT_SPLASH.deferred + 1] = { "timer", r[3] }
+                else
+                    BOOT_SPLASH.deferred[#BOOT_SPLASH.deferred + 1] = { evName, r[3], r[4], r[5], r[6] }
+                end
+            end
+            pcall(tickBootSpinner)
+        end
+    end
+    stopBootTimer()
+    BOOT_SPLASH.active = false
+    if type(Boot) == "table" and type(Boot.finish) == "function" then pcall(Boot.finish) end
+    bootFlushDeferred()
+end
+pcall(function() Boot.begin(BOOT_SPLASH.opts) end)
+
 
 scale = isPocket
     and math.max(0.32, math.min(W / 492, H / 328))
@@ -874,6 +957,7 @@ function gsp(px)
     return math.max(1, math.floor(px * globalUiScale()))
 end
 
+pcall(tickBootSpinner)
 -- 3. Палитры и звуковые пресеты (палитры берём из модуля дизайна)
 accents = Design.accents
 bgPresets = Design.bgPresets
@@ -961,6 +1045,14 @@ state = {
     batteryPct = 100,
     helpOpen = false,
     mods = { ctrl = false, shift = false, alt = false },
+    ctrlDown = false, shiftDown = false,
+    ctrlLeftDown = false, ctrlRightDown = false,
+    shiftLeftDown = false, shiftRightDown = false,
+    clipboard = "",
+    suppressPasteUntil = 0,
+    allowHostPasteUntil = 0,
+    suppressVChar = false,
+    suppressVCharUntil = 0,
     inputLayout = "EN",
 
     -- Экранная клавиатура (раскладки из axis/keylayouts.lua; включаются в Настройках)
@@ -970,6 +1062,7 @@ state = {
     kbShift = false,
     ext = {},
 
+    notifications = {}, -- системные toast-уведомления (Chess: приглашения, ничья и т.п.)
     startOpen = false,
     launcherRowOffset = 0,
     launcherSel = 0, -- 0 = без подсветки, пока нет наведения/клавиатуры
@@ -1142,6 +1235,29 @@ state = {
     },
     lastShortcutDrag = nil,
 }
+
+-- Redstone Persistence: применяем сохранённые настройки редстоуна к state и привязываем
+-- провайдер пользовательских настроек (сохраняются вместе с выходами).
+if type(redstoneBootSettings) == "table" then
+    if type(redstoneBootSettings.inSide) == "string" and redstoneBootSettings.inSide ~= "" then
+        state.rsInSide = redstoneBootSettings.inSide
+    end
+    if type(redstoneBootSettings.outSide) == "string" and redstoneBootSettings.outSide ~= "" then
+        state.rsOutSide = redstoneBootSettings.outSide
+    end
+end
+if type(RedstoneState) == "table" and type(RedstoneState.bindUserSettings) == "function" then
+    pcall(function()
+        RedstoneState.bindUserSettings(function()
+            return { inSide = state.rsInSide, outSide = state.rsOutSide }
+        end)
+    end)
+end
+function notifyRedstoneSettingsChanged()
+    if type(RedstoneState) == "table" and type(RedstoneState.noteChange) == "function" then
+        pcall(RedstoneState.noteChange)
+    end
+end
 
 -- Глобальный флаг рендера: при false UI/видео не отправляют команды на GPU,
 -- но логика (таймеры, звук, Minions, прогресс Player) продолжает работать.
@@ -2551,19 +2667,35 @@ function cleanupAllDisplays()
     return true
 end
 
--- Штатное завершение / reboot тоже очищает экраны до выхода
+-- Штатное завершение / reboot: сначала мгновенно сохраняем редстоун, затем очищаем экраны.
+-- Защита от рекурсии — флаг RedstoneState._inPower в модуле redstone_state.
 if type(os) == "table" then
     local _axisOrigReboot = os.reboot
     local _axisOrigShutdown = os.shutdown
+    local _axisInPowerWrapper = false
     if type(_axisOrigReboot) == "function" then
         os.reboot = function(...)
-            pcall(cleanupAllDisplays)
+            if not _axisInPowerWrapper then
+                _axisInPowerWrapper = true
+                if type(RedstoneState) == "table" and type(RedstoneState.saveNow) == "function" then
+                    pcall(RedstoneState.saveNow, false)
+                end
+                pcall(cleanupAllDisplays)
+                _axisInPowerWrapper = false
+            end
             return _axisOrigReboot(...)
         end
     end
     if type(_axisOrigShutdown) == "function" then
         os.shutdown = function(...)
-            pcall(cleanupAllDisplays)
+            if not _axisInPowerWrapper then
+                _axisInPowerWrapper = true
+                if type(RedstoneState) == "table" and type(RedstoneState.saveNow) == "function" then
+                    pcall(RedstoneState.saveNow, false)
+                end
+                pcall(cleanupAllDisplays)
+                _axisInPowerWrapper = false
+            end
             return _axisOrigShutdown(...)
         end
     end
@@ -2733,8 +2865,8 @@ function Backend.clear(surface, r, g, b)
         TermBackend:setActive(surface and (surface.surf or surface) or TermBackend.active)
         return TermBackend:clear(r, g, b)
     end
-    local sd, h = surface and surface.disp or disp, surface and surface.disp or disp
-    pcall(gpu.clear, sd or h, r, g, b)
+    local rawDisp = surface and surface.disp or disp
+    pcall(gpu.clear, rawDisp, r, g, b)
     return true
 end
 function Backend.rect(surface, x, y, w, h, r, g, b)
@@ -3419,6 +3551,7 @@ comm = Communication.create({
 axisChat = comm.axisChat
 refreshModems()
 
+pcall(tickBootSpinner)
 -- 4. Графические примитивы
 MAX_FONT_SIZE = 64
 
@@ -4117,6 +4250,7 @@ function drawVectorIcon(name, cx, cy, size, col, bgCol)
     end
 end
 
+pcall(tickBootSpinner)
 -- 5. Предрасчёт рельефной 3D-сетки обоев (кэш на каждое разрешение экрана)
 terrainCache = nil
 terrainCaches = {}
@@ -4244,6 +4378,7 @@ function drawWallpaper(th)
     end
 end
 
+pcall(tickBootSpinner)
 -- 6. Реестр приложений
 appDefs = {
     { id = "system",     title = "Files",      label = "Папка",        icon = "folder",     termIcon = "(/)" },
@@ -4256,6 +4391,7 @@ appDefs = {
     { id = "chat",       title = "Chat",       label = "Чат",          icon = "chat",       termIcon = "(c)" },
     { id = "video",      title = "Video",      label = "Видео",        icon = "video",      termIcon = "(v)" },
     { id = "player",     title = "Player",     label = "Плеер",        icon = "play",       termIcon = "(P)", aliases = { "AXV", "Пиксельный плеер", "Pixel Player", "Видеоплеер" } },
+    { id = "asksis",     title = "Asksis",     label = "Asksis",       icon = "asksis",     termIcon = "(A)", aliases = { "Браузер", "Browser", "Интернет", "Навигатор", "Asksis" } },
     { id = "redstone",   title = "Redstone",   label = "Redstone",     icon = "redstone",   termIcon = "(r)" },
     { id = "music",      title = "Music",      label = "Музыка",       icon = "music",      termIcon = "(n)" },
     { id = "audio",      title = "Audio",      label = "Аудио",        icon = "audio",      termIcon = "MUS", aliases = { "Аудио", "Фоновая музыка", "Music Box" } },
@@ -4271,6 +4407,8 @@ appDefs = {
     { id = "vista",      title = "Vista",      label = "Vista",        icon = "camera",     termIcon = "(V)", module = "vista", aliases = { "Cameras", "Камеры" } },
     { id = "minions",    title = "Minions",    label = "Миньоны",      icon = "minions",    termIcon = "(M)", aliases = { "Turtles", "Черепашки", "Миньоны" } },
     { id = "store",      title = "Store",      label = "Магазин",      icon = "store",      termIcon = "($)" },
+    { id = "chess",      title = "Chess",      label = "Шахматы",      icon = "chess",      termIcon = "(K)", aliases = { "Шахматы", "AxisFish", "Chess" } },
+    { id = "axion",      title = "Axion",      label = "Аксион",       icon = "axion",      termIcon = "(X)", aliases = { "Axion", "Аксион", "Блоки", "Blocks" } },
     { id = "settings",   title = "Settings",   label = "Настройки",    icon = "settings",   termIcon = "(*)", hiddenInGrid = true, protected = true },
 }
 
@@ -4319,6 +4457,7 @@ pcall(Store.refreshApps)
 -- 6.2 Сохранение настроек интерфейса, ярлыков, папок и закреплённых приложений
 UI_CONFIG_FILE = "axis/config.json"
 
+pcall(tickBootSpinner)
 -- ===== Виртуальная клавиатура: раскладки и переключение только включённых языков =====
 function kbEnabledIds()
     state.kbLangs = KeyLayouts.normalize(state.kbLangs)
@@ -4835,6 +4974,15 @@ function getWinRect(id)
         elseif id == "player" and not pocket then
             dw = math.floor(pw * 0.86)
             dh = math.floor(ph * 0.82)
+        elseif id == "chess" and not pocket then
+            dw = math.floor(pw * 0.88)
+            dh = math.floor(ph * 0.84)
+        elseif id == "axion" and not pocket then
+            dw = math.floor(pw * 0.86)
+            dh = math.floor(ph * 0.88)
+        elseif id == "asksis" and not pocket then
+            dw = math.floor(pw * 0.90)
+            dh = math.floor(ph * 0.86)
         elseif id == "settings" and not pocket then
             dw = math.floor(pw * 0.80)
             dh = math.floor(ph * 0.78)
@@ -4892,6 +5040,12 @@ function openApp(id)
         pcall(PixelPlayer.onOpen)
     elseif id == "audio" and type(AudioApp) == "table" then
         pcall(AudioApp.scanFiles)
+    elseif id == "chess" and type(Chess) == "table" and type(Chess.onOpen) == "function" then
+        pcall(Chess.onOpen)
+    elseif id == "asksis" and type(Asksis) == "table" and type(Asksis.onOpen) == "function" then
+        pcall(Asksis.onOpen)
+    elseif id == "axion" and type(Axion) == "table" and type(Axion.onOpen) == "function" then
+        pcall(Axion.onOpen)
     end
     if Store and type(Store.onOpenApp) == "function" then pcall(Store.onOpenApp, id) end
     local restoreMax = (state.maximizedRestore == id)
@@ -4935,6 +5089,21 @@ function openApp(id)
     end
 end
 
+-- Asksis: запуск браузера с URL из консоли/скриптов: asksis.open("axis://wiki")
+asksis = asksis or {}
+function asksis.open(url, opts)
+    if type(Asksis) ~= "table" or type(Asksis.open) ~= "function" then return false end
+    local o = {}
+    if type(opts) == "table" then for k, v in pairs(opts) do o[k] = v end end
+    o._fromUI = true
+    if o.newTab == nil then o.newTab = false end
+    local route = Asksis.open(url, o)
+    openApp("asksis")
+    if type(markScreenDirty) == "function" then pcall(markScreenDirty, "all") end
+    if type(redrawAfterEvent) == "function" then pcall(redrawAfterEvent) end
+    return route or true
+end
+
 function closeApp(id)
     for i = #state.openWins, 1, -1 do
         if state.openWins[i] == id then
@@ -4954,6 +5123,8 @@ function closeApp(id)
     end
     if id == "player" and type(PixelPlayer) == "table" and type(PixelPlayer.onClose) == "function" then
         pcall(PixelPlayer.onClose)
+    elseif id == "chess" and type(Chess) == "table" and type(Chess.onClose) == "function" then
+        pcall(Chess.onClose)
     elseif id == "video" then
         state.video.fullscreen = false
         if player then
@@ -4961,6 +5132,10 @@ function closeApp(id)
             pcall(function() player.disconnect() end)
         end
         if MediaPlayer and MediaPlayer.onClose then pcall(MediaPlayer.onClose) end
+    elseif id == "asksis" and type(Asksis) == "table" and type(Asksis.onClose) == "function" then
+        pcall(Asksis.onClose)
+    elseif id == "axion" and type(Axion) == "table" and type(Axion.onClose) == "function" then
+        pcall(Axion.onClose)
     end
     if Store and type(Store.onCloseApp) == "function" then pcall(Store.onCloseApp, id) end
     if state.activeWin == id then
@@ -4999,6 +5174,169 @@ function minimizeApp(id)
     if type(markWindowDirty) == "function" then markWindowDirty(id) end
 end
 
+pcall(tickBootSpinner)
+-- ===== Системные всплывающие уведомления (toast) для фоновых сервисов (Chess и др.) =====
+-- Уведомление: { id, title, lines = {..}, buttons = { {label=, action=fn}, ... }, ttl (сек), onExpire }
+function pushNotification(n)
+    if type(state) ~= "table" or type(n) ~= "table" then return nil end
+    if type(state.notifications) ~= "table" then state.notifications = {} end
+    local nowC = os.clock()
+    local id = tostring(n.id or ("n" .. tostring(#state.notifications + 1) .. "_" .. tostring(math.floor(nowC * 1000) % 1000000)))
+    n.id = id
+    n.created = nowC
+    if n.ttl == nil then n.ttl = 15 end
+    if type(n.lines) ~= "table" then n.lines = {} end
+    for i = #state.notifications, 1, -1 do
+        if state.notifications[i].id == id then table.remove(state.notifications, i) end
+    end
+    state.notifications[#state.notifications + 1] = n
+    while #state.notifications > 4 do table.remove(state.notifications, 1) end
+    if type(markScreenDirty) == "function" then pcall(markScreenDirty, "all") end
+    return id
+end
+
+function removeNotification(id)
+    if type(state) ~= "table" or type(state.notifications) ~= "table" then return false end
+    for i = #state.notifications, 1, -1 do
+        if state.notifications[i].id == id then table.remove(state.notifications, i); return true end
+    end
+    return false
+end
+
+function getNotifications()
+    if type(state) ~= "table" then return {} end
+    if type(state.notifications) ~= "table" then state.notifications = {} end
+    return state.notifications
+end
+
+function tickNotifications(nowC)
+    local list = getNotifications()
+    if #list == 0 then return false end
+    local changed = false
+    for i = #list, 1, -1 do
+        local n = list[i]
+        if type(n) == "table" and n.ttl and n.ttl > 0 and (nowC - (n.created or nowC)) >= n.ttl then
+            table.remove(list, i)
+            if type(n.onExpire) == "function" then pcall(n.onExpire) end
+            changed = true
+        end
+    end
+    return changed
+end
+
+-- GPU-отрисовка уведомлений (поверх окон, в правом верхнем углу под Top Bar)
+function renderNotificationsGpu(th)
+    local list = getNotifications()
+    if #list == 0 then return end
+    local shown = math.min(#list, 2)
+    local nw = math.min(sp(200), math.max(sp(120), W - sp(16)))
+    local x = W - nw - sp(10)
+    local y = sp(34)
+    for k = 0, shown - 1 do
+        local n = list[#list - k]
+        if type(n) == "table" and y < H - sp(30) then
+            local lines = n.lines or {}
+            local hasButtons = type(n.buttons) == "table" and #n.buttons > 0
+            local lineH = sp(12)
+            local pad = sp(8)
+            local h = pad + sp(14) + #lines * lineH + (hasButtons and sp(24) or 0) + sp(2)
+            drawBox(x, y, nw, h, sp(6), th.panel, true)
+            drawBox(x, y, nw, h, sp(6), th.accent, false)
+            drawBox(x + sp(1), y + sp(5), sp(3), h - sp(10), sp(1), th.accent, true)
+            drawLabel(clipTextToWidth(tostring(n.title or "Notification"), nw - pad * 2 - sp(6), 8, "bold"), x + pad + sp(3), y + pad - sp(2), th.accent, 8, "bold")
+            local ly = y + pad + sp(12)
+            for i, line in ipairs(lines) do
+                drawLabel(clipTextToWidth(tostring(line), nw - pad * 2 - sp(6), 7), x + pad + sp(3), ly, th.fg, 7)
+                ly = ly + lineH
+            end
+            if hasButtons then
+                local bx = x + pad + sp(3)
+                local bh = sp(19)
+                local by = y + h - pad - bh + sp(3)
+                for _, btn in ipairs(n.buttons) do
+                    local lbl = tostring(btn.label or "OK")
+                    local bw = math.max(sp(40), measureLabelWidth(lbl, 7, "bold") + sp(18))
+                    if bx + bw <= x + nw - pad then
+                        local primary = (lbl == "Accept")
+                        drawBox(bx, by, bw, bh, sp(4), primary and th.accent or th.card, true)
+                        drawBox(bx, by, bw, bh, sp(4), primary and th.accent or th.line, false)
+                        drawCenteredLabel(clipTextToWidth(lbl, bw - sp(6), 7, "bold"), bx + bw / 2, by + math.floor((bh - calcFontSize(7)) / 2), primary and th.bg or th.fg, 7, "bold")
+                        local nid, action = n.id, btn.action
+                        addZone(bx, by, bw, bh, function()
+                            removeNotification(nid)
+                            if type(action) == "function" then pcall(action) end
+                            if type(markScreenDirty) == "function" then pcall(markScreenDirty, "all") end
+                            redrawAfterEvent()
+                        end)
+                        bx = bx + bw + sp(5)
+                    end
+                end
+            else
+                local nid = n.id
+                addZone(x, y + h - sp(16), nw, sp(16), function()
+                    removeNotification(nid)
+                    redrawAfterEvent()
+                end)
+            end
+            y = y + h + sp(6)
+        end
+    end
+end
+
+-- Терминальная отрисовка уведомлений (termBackend / Pocket, без gpu.*)
+function renderTermNotifications(tw, th, put, zone, clip, C)
+    local list = getNotifications()
+    if #list == 0 then return end
+    local nw = math.min(tw, 30)
+    local x0 = math.max(1, tw - nw + 1)
+    local y = 3
+    local shown = 0
+    for k = 0, #list - 1 do
+        if shown >= 2 then break end
+        local n = list[#list - k]
+        if type(n) == "table" and y <= th - 3 then
+            local lines = n.lines or {}
+            local hasButtons = type(n.buttons) == "table" and #n.buttons > 0
+            local rowCount = 1 + #lines + (hasButtons and 1 or 0)
+            if y + rowCount - 1 <= th - 1 then
+                for yy = y, y + rowCount - 1 do
+                    put(x0, yy, string.rep(" ", nw), C.fg, C.panel)
+                end
+                for xx = x0, x0 + nw - 1 do
+                    TermBackend:termSet(xx, y, "-", C.accent, C.panel)
+                end
+                put(x0 + 1, y, clip(" " .. tostring(n.title or "Notification") .. " ", nw - 2), C.accent, C.panel)
+                for i, line in ipairs(lines) do
+                    put(x0 + 1, y + i, clip(tostring(line), nw - 2), C.fg, C.panel)
+                end
+                if hasButtons then
+                    local bx = x0 + 1
+                    local by = y + rowCount - 1
+                    for _, btn in ipairs(n.buttons) do
+                        local lbl = tostring(btn.label or "OK")
+                        local tok = "[" .. lbl .. "]"
+                        if bx + #tok - 1 <= x0 + nw - 1 then
+                            put(bx, by, tok, C.accent, C.card)
+                            local nid, action = n.id, btn.action
+                            zone(bx, by, #tok, 1, function()
+                                removeNotification(nid)
+                                if type(action) == "function" then pcall(action) end
+                            end)
+                            bx = bx + #tok + 1
+                        end
+                    end
+                else
+                    local nid = n.id
+                    zone(x0, y + rowCount - 1, nw, 1, function() removeNotification(nid) end)
+                end
+                y = y + rowCount + 1
+                shown = shown + 1
+            end
+        end
+    end
+end
+
+pcall(tickBootSpinner)
 -- ===== Единый текстовый ввод (axis/ui/textinput.lua) для Notes / Console / Chat =====
 function getInputLayout()
     if state.inputLayout ~= "EN" and state.inputLayout ~= "RU" then state.inputLayout = "EN" end
@@ -5032,7 +5370,7 @@ function getTextInputFields()
         F.notes = TextInput.new({ id = "notes", multiline = true, maxLen = 4000, text = state.noteText or "", layout = layout })
     end
     if type(F.console) ~= "table" then
-        F.console = TextInput.new({ id = "console", multiline = false, maxLen = 400, text = state.consoleInput or "", layout = layout })
+        F.console = TextInput.new({ id = "console", multiline = false, maxLen = 1024, text = state.consoleInput or "", layout = layout })
     end
     if type(F.chat) ~= "table" then F.chat = {} end
     return F
@@ -5060,7 +5398,7 @@ function getChatField(mode)
     local f = F.chat[mode]
     local cur = (state.chatInput and state.chatInput[mode]) or ""
     if type(f) ~= "table" then
-        f = TextInput.new({ id = "chat" .. tostring(mode), multiline = false, maxLen = 240, text = cur, layout = getInputLayout() })
+        f = TextInput.new({ id = "chat" .. tostring(mode), multiline = false, maxLen = 1024, text = cur, layout = getInputLayout() })
         F.chat[mode] = f
     elseif f.text ~= cur then
         TextInput.setText(f, cur, true)
@@ -5098,6 +5436,7 @@ function focusedTextFieldWindow()
     if state.startOpen or state.helpOpen or state.scriptPrompt or state.context or state.imagePickerOpen then return nil end
     local w = state.activeWin
     if w == "notes" or w == "terminal" or w == "chat" then return w end
+    if w == "asksis" and type(Asksis) == "table" and type(Asksis.omniboxFocused) == "function" and Asksis.omniboxFocused() then return w end
     return nil
 end
 
@@ -5158,11 +5497,53 @@ function pushAxisClipboard(text)
 end
 
 function readAxisClipboard()
-    if type(clipboard) == "table" and type(clipboard.get) == "function" then
-        local ok, v = pcall(clipboard.get)
-        if ok and type(v) == "string" and v ~= "" then return v end
-    end
+    -- Внутренний буфер обмена Axis OS: только то, что скопировано внутри ОС.
+    -- Реальный системный буфер приходит отдельным событием "paste" (Ctrl+Shift+V).
     return tostring(state.clipboard or "")
+end
+
+function axisPasteNowMs()
+    if type(os) == "table" and type(os.epoch) == "function" then
+        local ok, v = pcall(os.epoch, "utc")
+        if ok and type(v) == "number" then return v end
+    end
+    return 0
+end
+
+local function axisPasteChars(s)
+    if type(TextInput) == "table" and type(TextInput.chars) == "function" then
+        local ok, chars = pcall(TextInput.chars, s)
+        if ok and type(chars) == "table" then return chars end
+    end
+    local chars = {}
+    for ch in tostring(s or ""):gmatch("[%z\1-\127\194-\244][\128-\191]*") do chars[#chars + 1] = ch end
+    return chars
+end
+
+function axisSanitizePaste(text, singleLine, limit)
+    local s = tostring(text or "")
+    s = s:gsub("\r", ""):gsub("%z", "")
+    if singleLine then s = s:gsub("\n", " ") end
+    limit = tonumber(limit) or 1024
+    if limit > 0 then
+        local chars = axisPasteChars(s)
+        if #chars > limit then
+            local out = {}
+            for i = 1, limit do out[i] = chars[i] end
+            s = table.concat(out)
+        end
+    end
+    return s
+end
+
+function axisPasteTargetMultiline()
+    if state.runOpen then return false end
+    if state.activeWin and type(Asksis) == "table" and Asksis.isApp(state.activeWin) and not state.startOpen then
+        return false
+    end
+    local ctx = activeTextField()
+    if ctx and type(ctx.field) == "table" then return ctx.field.multiline == true end
+    return false
 end
 
 function textInputSelectAll()
@@ -5198,25 +5579,68 @@ function textInputPaste(payload)
     resetCursorBlink()
     local text = payload
     if text == nil then text = readAxisClipboard() end
-    if type(text) ~= "string" or text == "" then return false end
-    local changed = TextInput.paste(ctx.field, text)
+    local clean = axisSanitizePaste(text, ctx.field.multiline ~= true, 1024)
+    if clean == "" then return false end
+    local changed = TextInput.paste(ctx.field, clean)
     if changed then syncTextField(ctx) end
     return changed
 end
 
-function pasteIntoActive(text)
+function pasteIntoActive(text, opts)
+    local multiline = axisPasteTargetMultiline()
+    local clean = axisSanitizePaste(text, not multiline, 1024)
+    if clean == "" then return false end
     if state.runOpen and type(RunWin) == "table" and RunWin.paste then
-        return RunWin.paste(text)
+        return RunWin.paste(clean)
     end
     if state.helpOpen or state.scriptPrompt then return false end
+    if state.activeWin and type(Asksis) == "table" and Asksis.isApp(state.activeWin) and not state.startOpen then
+        return Asksis.paste(clean)
+    end
     resetCursorBlink()
     local ctx = activeTextField()
     if ctx then
-        local changed = TextInput.paste(ctx.field, tostring(text or ""))
+        local changed = TextInput.paste(ctx.field, clean)
         if changed then syncTextField(ctx) end
         return changed
     end
-    return typeTextIntoActive(tostring(text or ""))
+    return typeTextIntoActive(clean, true)
+end
+
+-- Ctrl+V = внутренний буфер Axis OS; Ctrl+Shift+V = реальный системный paste.
+function axisHandlePasteKey(k, held)
+    if k ~= keys.v then return false end
+    local ctrl = (state.ctrlDown == true) or (state.mods and state.mods.ctrl == true)
+    if not ctrl then return false end
+    if state.mods and state.mods.alt then return false end
+    state.suppressVChar = true
+    state.suppressVCharUntil = axisPasteNowMs() + 300
+    if held then return true end
+    local shift = (state.shiftDown == true) or (state.mods and state.mods.shift == true)
+    local now = axisPasteNowMs()
+    if shift then
+        state.allowHostPasteUntil = now + 300
+        state.suppressPasteUntil = 0
+        return true
+    end
+    state.suppressPasteUntil = now + 150
+    state.allowHostPasteUntil = 0
+    local txt = readAxisClipboard()
+    if txt ~= "" then
+        pasteIntoActive(txt, { source = "internal" })
+    end
+    return true
+end
+
+function axisHandlePasteEvent(text)
+    local now = axisPasteNowMs()
+    local allowHost = (tonumber(state.allowHostPasteUntil) or 0) > now
+    local suppress = (tonumber(state.suppressPasteUntil) or 0) > now
+    if suppress and not allowHost then
+        return false
+    end
+    if allowHost then state.allowHostPasteUntil = 0 end
+    return pasteIntoActive(text or "", { source = "host" })
 end
 
 function textInputToggleLayout()
@@ -5261,16 +5685,13 @@ function textInputHotkey(k, held)
     local ctrl = state.mods and state.mods.ctrl
     local shift = state.mods and state.mods.shift
     if ctrl then
-        if k == keys.a or k == keys.c or k == keys.x or k == keys.v then
+        if k == keys.v then return axisHandlePasteKey(k, held) end
+        if k == keys.a or k == keys.c or k == keys.x then
             local ctx = activeTextField()
             if not ctx then return false end
             if k == keys.a then TextInput.selectAll(ctx.field); return true end
             if k == keys.c then return textInputCopy() end
             if k == keys.x then return textInputCut() end
-            if k == keys.v then
-                textInputPaste(nil)
-                return true
-            end
         end
         return false
     end
@@ -5322,21 +5743,36 @@ end
 -- Ввод символов с виртуальной или физической клавиатуры
 -- (global) local calcPress
 
-function typeTextIntoActive(ch)
+function typeTextIntoActive(ch, bypassMods)
     if state.runOpen and type(RunWin) == "table" and RunWin.typeChar then
         return RunWin.typeChar(ch)
     end
     if state.helpOpen then return false end
     if state.scriptPrompt then return false end
     if type(ch) ~= "string" or ch == "" then return false end
+    if state.suppressVChar and (ch == "v" or ch == "V") then
+        local untilMs = tonumber(state.suppressVCharUntil) or 0
+        local nowMs = axisPasteNowMs()
+        state.suppressVChar = false
+        if nowMs <= untilMs or untilMs == 0 then return true end
+    elseif state.suppressVChar then
+        state.suppressVChar = false
+    end
     resetCursorBlink()
-    if state.mods and (state.mods.ctrl or state.mods.alt) then return false end
+    if not bypassMods and state.mods and (state.mods.ctrl or state.mods.alt) then return false end
     if state.suppressSpaceChar then
         state.suppressSpaceChar = false
         if ch == " " then return true end
     end
     ch = ch:gsub("[%c]", "")
     if ch == "" then return false end
+    if state.activeWin and type(Axion) == "table" and type(Axion.isApp) == "function" and Axion.isApp(state.activeWin) and not state.startOpen then
+        if type(Axion.typeText) == "function" then Axion.typeText(ch) end
+        return true
+    end
+    if state.activeWin and type(Asksis) == "table" and Asksis.isApp(state.activeWin) and not state.startOpen then
+        return Asksis.typeText(ch)
+    end
     if state.startOpen then
         state.launcherSearch = utf8Sub(state.launcherSearch .. ch, 1, 40)
         state.launcherRowOffset = 0
@@ -5436,6 +5872,9 @@ end
 function backspaceActive()
     if state.scriptPrompt then return false end
     resetCursorBlink()
+    if state.activeWin and type(Asksis) == "table" and Asksis.isApp(state.activeWin) and not state.startOpen then
+        return Asksis.backspace()
+    end
     if state.activeWin and Store and state.activeWin == Store.appId then
         return Store.backspace()
     end
@@ -6139,9 +6578,10 @@ do
         local out = createEmptyGrid()
         local cap = tonumber(maxColor) or 8
         for y = 1, PC_H do
-            if type(g[y]) ~= "table" or #g[y] ~= PC_W then return nil end
+            if type(g[y]) ~= "table" or #g[y] > PC_W then return nil end
             for x = 1, PC_W do
                 local n = g[y][x]
+                if n == nil then n = 0 end -- прозрачная клетка (JSON null / nil) -> 0
                 if type(n) ~= "number" or n % 1 ~= 0 or n < 0 or n > cap then return nil end
                 out[y][x] = n
             end
@@ -6158,11 +6598,18 @@ do
         if type(raw) == "table" then
             for i = 1, #raw do
                 local e = raw[i]
-                if type(e) == "table" and tonumber(e[1]) and tonumber(e[2]) and tonumber(e[3]) then
+                local r, g, b
+                if type(e) == "table" then
+                    r, g, b = tonumber(e[1] or e.r), tonumber(e[2] or e.g), tonumber(e[3] or e.b)
+                elseif type(e) == "string" then
+                    local h = e:match("^%s*#?(%x%x%x%x%x%x)%s*$")
+                    if h then r, g, b = tonumber(h:sub(1, 2), 16), tonumber(h:sub(3, 4), 16), tonumber(h:sub(5, 6), 16) end
+                end
+                if r and g and b then
                     pal[i] = {
-                        clamp(math.floor(tonumber(e[1])), 0, 255),
-                        clamp(math.floor(tonumber(e[2])), 0, 255),
-                        clamp(math.floor(tonumber(e[3])), 0, 255),
+                        clamp(math.floor(r), 0, 255),
+                        clamp(math.floor(g), 0, 255),
+                        clamp(math.floor(b), 0, 255),
                     }
                 end
             end
@@ -6192,24 +6639,188 @@ do
         if legacy then return {{name="Background",visible=true,pixels=legacy}}, 1, nil end
     end
 
-    function pc.load(path)
-        path = path or state.pcPath or defaultPath
-        if not fs.exists(path) or fs.isDir(path) then state.pcStatus="File not found"; return false end
-        if fs.getSize(path) > 160000 then state.pcStatus="File too large"; return false end
+    -- ===== PhotoCraft: пути, безопасная сериализация, сохранение/загрузка =====
+
+    -- Нормализация пути: пробелы по краям, ведущие/двойные слэши, запрещённые <>:"|?* и
+    -- управляющие символы; ".." отклоняется; добавляется расширение .pcimg.
+    local function normalizePcPath(raw)
+        local s = tostring(raw or ""):gsub("\\", "/")
+        s = s:match("^%s*(.-)%s*$") or ""
+        if s == "" then return nil end
+        local parts = {}
+        for rawSeg in (s .. "/"):gmatch("([^/]*)/") do
+            local seg = rawSeg:gsub('[<>:"|%?%*%c]', "")
+            seg = seg:match("^%s*(.-)%s*$") or ""
+            if seg == ".." then return nil end
+            seg = seg:gsub("[%s%.]+$", "")
+            if seg ~= "" and seg ~= "." then parts[#parts + 1] = seg end
+        end
+        local path = table.concat(parts, "/")
+        if path == "" then return nil end
+        if not path:lower():match("%.pcimg$") then path = path .. ".pcimg" end
+        if (path:match("([^/]+)$") or path) == ".pcimg" then return nil end
+        return path
+    end
+    pc.normalizePath = normalizePcPath
+
+    local function pcOutOfSpace(free)
+        local kb = math.max(0, math.floor((tonumber(free) or 0) / 1024))
+        return string.format("Out of space (%d KB free)", kb)
+    end
+
+    local function pcFreeSpace(dir)
+        if type(fs) ~= "table" or type(fs.getFreeSpace) ~= "function" then return nil end
+        local ok, v = pcall(fs.getFreeSpace, dir)
+        if ok and type(v) == "number" then return v end
+        return nil
+    end
+
+    local function pcPathExists(p)
+        local ok, e = pcall(fs.exists, p)
+        return ok and e == true
+    end
+
+    local function pcCleanErr(e)
+        e = tostring(e or ""):gsub("^.-:%d+:%s*", "")
+        return (e:gsub("%s+", " "):sub(1, 60))
+    end
+
+    -- Пиксель -> индекс палитры: число (индекс, 0 = прозрачный), "#RRGGBB", {r,g,b}; nil/мусор -> 0.
+    local function pcResolvePixel(v, pal, lookup)
+        if type(v) == "number" and v == v and v >= 0 and v < 1e9 then
+            local n = math.floor(v)
+            if n == v then
+                if n > #pal then n = #pal end
+                return n
+            end
+            return 0
+        end
+        local r, g, b
+        if type(v) == "string" then
+            local h = v:match("^%s*#?(%x%x%x%x%x%x)%s*$")
+            if h then r, g, b = tonumber(h:sub(1, 2), 16), tonumber(h:sub(3, 4), 16), tonumber(h:sub(5, 6), 16) end
+        elseif type(v) == "table" then
+            r, g, b = tonumber(v[1] or v.r), tonumber(v[2] or v.g), tonumber(v[3] or v.b)
+        end
+        if not (r and g and b and r == r and g == g and b == b) then return 0 end
+        r, g, b = clamp(math.floor(r), 0, 255), clamp(math.floor(g), 0, 255), clamp(math.floor(b), 0, 255)
+        local key = r .. "," .. g .. "," .. b
+        local idx = lookup[key]
+        if not idx then
+            idx = #pal + 1
+            if idx > 256 then idx = 256 else pal[idx] = { r, g, b } end
+            lookup[key] = idx
+        end
+        return idx
+    end
+
+    -- Снимок холста для файла: только простые сериализуемые данные (числа/строки/boolean/таблицы),
+    -- без функций/userdata/ссылок на state; все клетки — валидные индексы палитры (nil -> 0).
+    local function buildSavePayload()
+        local src = getPcPalette()
+        local pal, lookup = {}, {}
+        for i = 1, math.max(1, #src) do
+            local c = src[i]
+            local r = clamp(math.floor(tonumber(type(c) == "table" and (c[1] or c.r) or 0) or 0), 0, 255)
+            local g = clamp(math.floor(tonumber(type(c) == "table" and (c[2] or c.g) or 0) or 0), 0, 255)
+            local b = clamp(math.floor(tonumber(type(c) == "table" and (c[3] or c.b) or 0) or 0), 0, 255)
+            pal[i] = { r, g, b }
+            local key = r .. "," .. g .. "," .. b
+            lookup[key] = lookup[key] or i
+        end
+        if #pal < 1 then pal = cleanPalette(nil) end
+        local layersOut = {}
+        local ls = state.pcLayers
+        local n = type(ls) == "table" and math.min(#ls, maxLayers) or 0
+        for i = 1, n do
+            local l = ls[i]
+            if type(l) == "table" then
+                local px = type(l.pixels) == "table" and l.pixels or nil
+                local grid = {}
+                for y = 1, PC_H do
+                    local row = px and px[y] or nil
+                    local out = {}
+                    for x = 1, PC_W do
+                        out[x] = pcResolvePixel(type(row) == "table" and row[x] or nil, pal, lookup)
+                    end
+                    grid[y] = out
+                end
+                local nm = tostring(l.name or ("Layer " .. i)):gsub("[%c]", "")
+                layersOut[#layersOut + 1] = { name = utf8Sub(nm, 1, 24), visible = (l.visible ~= false), pixels = grid }
+            end
+        end
+        if #layersOut == 0 then
+            local l = layer("Background")
+            layersOut[1] = { name = l.name, visible = true, pixels = l.pixels }
+        end
+        return {
+            format = "PhotoCraft", version = 3, width = PC_W, height = PC_H,
+            active = clamp(math.floor(tonumber(state.pcActive) or 1), 1, #layersOut),
+            layers = layersOut, palette = pal,
+        }
+    end
+
+    local function pcOpenWrite(path)
+        local ok, fh, err = pcall(fs.open, path, "w")
+        if not ok then return nil, tostring(fh) end
+        if not fh then return nil, tostring(err or "cannot open file") end
+        return fh
+    end
+
+    -- Запись файла целиком с pcall; при ошибке удаляет недописанный файл и возвращает
+    -- (false, короткий статус). freeDir — папка для оценки свободного места в сообщении.
+    local function pcWriteFile(path, data, freeDir)
+        local function mapErr(e)
+            local low = tostring(e or ""):lower()
+            if low:find("space", 1, true) then return pcOutOfSpace(pcFreeSpace(freeDir) or 0) end
+            if low:find("read%-only") or low:find("read only") or low:find("access denied") then return "Read-only" end
+            if low:find("invalid path") or low:find("bad path") then return "Bad path" end
+            if low:find("too many files") then return "Too many files open" end
+            return "Write err: " .. pcCleanErr(e)
+        end
+        local fh, oerr = pcOpenWrite(path)
+        if not fh then return false, mapErr(oerr) end
+        local okW, wErr = pcall(function()
+            local w, werr = fh.write(data)
+            if w == false then error(tostring(werr or "write failed"), 0) end
+        end)
+        local okC, cErr = pcall(function() fh.close() end)
+        if not okW then
+            pcall(fs.delete, path)
+            return false, mapErr(wErr)
+        end
+        if not okC then
+            pcall(fs.delete, path)
+            return false, mapErr(cErr)
+        end
+        return true
+    end
+
+    function pc.load(rawPath)
+        local path = normalizePcPath(rawPath or state.pcPath or defaultPath)
+        if not path then state.pcStatus = "Bad path"; return false end
+        local exists, isDir, sz = false, false, 0
+        pcall(function()
+            exists = fs.exists(path) == true
+            isDir = fs.isDir(path) == true
+            if exists and not isDir then sz = tonumber(fs.getSize(path)) or 0 end
+        end)
+        if not exists or isDir then state.pcStatus = "File not found"; return false end
+        if sz > 160000 then state.pcStatus = "File too large"; return false end
         local ok, layers, active, pal = pcall(function()
-            local f = assert(fs.open(path,"r"))
+            local f = assert(fs.open(path, "r"))
             local readOK, raw = pcall(f.readAll)
             f.close()
             if not readOK then error(raw) end
             return decode(raw)
         end)
-        if not ok or not layers then state.pcStatus="Invalid PhotoCraft file"; return false end
+        if not ok or not layers then state.pcStatus = "Invalid PhotoCraft file"; return false end
         change(function()
             state.pcLayers, state.pcActive, state.pcPath = layers, active, path
             if type(pal) == "table" then state.pcPalette = cleanPalette(pal) end
             getPcPalette()
             state.pcColorIdx = clamp(tonumber(state.pcColorIdx) or 1, 1, #getPcPalette())
-        end,"Opened " .. fs.getName(path),true)
+        end, "Opened " .. fs.getName(path), true)
         return true
     end
 
@@ -6218,71 +6829,176 @@ do
             state.pcLayers, state.pcActive, state.pcPath = {layer("Background")}, 1, nil
             state.pcPalette = cleanPalette(nil)
             state.pcColorIdx = 1
-        end, "New project",true)
+        end, "New project", true)
     end
 
-    local function unique(path, suffix)
-        local i, p = 0, path .. suffix
-        while fs.exists(p) do i=i+1; p=path..suffix..i end
-        return p
-    end
-
-    function pc.save(path)
+    -- Сохранение: (true) | (false, короткая причина). Статус всегда короткий и понятный.
+    function pc.save(rawPath)
         pc.finish()
-        local ok = pcall(function()
-            assert(not fs.isDir(path))
-            local dir = fs.getDir(path)
-            if dir ~= "" and not fs.exists(dir) then fs.makeDir(dir) end
-            local data = textutils.serialiseJSON({format="PhotoCraft",version=3,
-                width=PC_W,height=PC_H,layers=state.pcLayers,active=state.pcActive,
-                palette=getPcPalette()})
-            local temp = unique(path,".tmp")
-            local f = assert(fs.open(temp,"w"))
-            local wrote, err = pcall(f.write,data)
-            f.close()
-            if not wrote then error(err) end
-            local backup
-            if fs.exists(path) then
-                backup = unique(path,".bak")
-                fs.move(path,backup)
+        state.pcSaveError = nil
+        local path = normalizePcPath(rawPath)
+        if not path then state.pcStatus = "Bad path"; return false, "Bad path" end
+        local function fail(msg, full)
+            state.pcStatus = msg
+            state.pcSaveError = full ~= nil and tostring(full) or msg
+            return false, msg
+        end
+        -- 1) Снимок холста и сериализация (ошибки не роняют ОС)
+        local okB, payload = pcall(buildSavePayload)
+        if not okB or type(payload) ~= "table" then return fail("Serialize err", payload) end
+        local okS, data = pcall(textutils.serialiseJSON, payload)
+        if not okS or type(data) ~= "string" then return fail("Serialize err", data) end
+        if #data > 150000 then return fail("Too large") end
+        -- 2) Проверки пути
+        local isDir = false
+        pcall(function() isDir = fs.isDir(path) == true end)
+        if isDir then return fail("Bad path", "target is a directory") end
+        if type(fs.isReadOnly) == "function" then
+            local okRO, ro = pcall(fs.isReadOnly, path)
+            if okRO and ro == true then return fail("Read-only") end
+        end
+        local dir = fs.getDir(path)
+        local targetDir = (dir ~= "" and dir or "/")
+        if dir ~= "" then
+            local dex, ddir = false, false
+            pcall(function() dex = fs.exists(dir) == true; ddir = fs.isDir(dir) == true end)
+            if dex and not ddir then return fail("Bad path", "parent is not a directory") end
+            if not dex then
+                local missing, cur = 0, dir
+                while cur ~= "" do
+                    local e = false
+                    pcall(function() e = fs.exists(cur) == true end)
+                    if e then break end
+                    missing = missing + 1
+                    cur = cur:match("^(.*)/[^/]+$") or ""
+                end
+                local f0 = pcFreeSpace(targetDir)
+                if f0 ~= nil and f0 < missing * 500 then return fail(pcOutOfSpace(f0)) end
+                local okM, mErr = pcall(fs.makeDir, dir)
+                if not okM then
+                    local e = tostring(mErr or "")
+                    if e:lower():find("space", 1, true) then return fail(pcOutOfSpace(pcFreeSpace(targetDir) or 0), mErr) end
+                    return fail("Bad path", mErr)
+                end
             end
-            local moved, why = pcall(fs.move,temp,path)
-            if not moved then
-                if backup and not fs.exists(path) then pcall(fs.move,backup,path) end
-                error(why)
-            end
-            if backup then pcall(fs.delete,backup) end
+        end
+        -- 3) Свободное место. В CC файл/папка стоят минимум 500 байт (MINIMUM_FILE_SIZE);
+        -- при перезаписи старый файл освобождает max(500, oldSize).
+        local oldExists = pcPathExists(path)
+        local oldSize = 0
+        if oldExists then pcall(function() oldSize = tonumber(fs.getSize(path)) or 0 end) end
+        local size = #data
+        local cost = math.max(500, size)
+        local tmp = path .. ".tmp"
+        local tmpExists, tmpIsDir, tmpSize = false, false, 0
+        pcall(function()
+            tmpExists = fs.exists(tmp) == true
+            tmpIsDir = tmpExists and fs.isDir(tmp) == true
+            if tmpExists and not tmpIsDir then tmpSize = tonumber(fs.getSize(tmp)) or 0 end
         end)
-        state.pcStatus = ok and ("Saved " .. fs.getName(path)) or "Save failed"
-        if ok then state.pcPath=path end
-        return ok
+        local free = pcFreeSpace(targetDir)
+        local canAtomic = not tmpIsDir and (free == nil or (free + (tmpExists and math.max(500, tmpSize) or 0) >= cost))
+        local canDirect = oldExists and (free == nil or (free + math.max(500, oldSize) >= cost))
+        if not canAtomic and not canDirect then
+            return fail(pcOutOfSpace(free or 0))
+        end
+        if canAtomic then
+            -- 4a) Атомарно: <path>.tmp -> close -> delete(path) -> move(tmp, path)
+            local okW, wMsg = pcWriteFile(tmp, data, targetDir)
+            if not okW then
+                if tmpExists and not tmpIsDir then pcall(fs.delete, tmp) end
+                return fail(wMsg or "Write err")
+            end
+            local sz = nil
+            pcall(function() sz = tonumber(fs.getSize(tmp)) end)
+            if sz ~= nil and sz ~= size then
+                pcall(fs.delete, tmp)
+                return fail("Write err: size mismatch")
+            end
+            if pcPathExists(path) then
+                local okD, dErr = pcall(fs.delete, path)
+                if not okD then
+                    pcall(fs.delete, tmp)
+                    return fail("Replace err: " .. pcCleanErr(dErr), dErr)
+                end
+            end
+            local okM, mErr = pcall(fs.move, tmp, path)
+            if not okM then
+                pcall(fs.delete, tmp)
+                return fail("Replace err: " .. pcCleanErr(mErr), mErr)
+            end
+        else
+            -- 4b) Места на .tmp+старый файл не хватает, но перезапись поверх старого помещается:
+            -- пишем напрямую с уже выполненной проверкой размера данных.
+            local okW, wMsg = pcWriteFile(path, data, targetDir)
+            if not okW then return fail(wMsg or "Write err") end
+        end
+        state.pcPath = path
+        state.pcStatus = "Saved " .. fs.getName(path)
+        return true
+    end
+
+    -- Отмена диалога ввода (Cancel/Esc/пустое имя): для сохранения — "Save cancelled".
+    function pc.cancelInput()
+        local input = state.pcInput
+        state.pcInput = nil
+        local kind = type(input) == "table" and input.kind or nil
+        if kind == "save" then state.pcStatus = "Save cancelled"
+        elseif kind == "load" then state.pcStatus = "Open cancelled"
+        else state.pcStatus = "Canceled" end
+        return true
+    end
+
+    -- Короткая строка статуса: статус важнее префикса и не обрезается на Pocket.
+    function pc.statusLine(prefix, suffix, maxChars)
+        prefix, suffix = tostring(prefix or ""), tostring(suffix or "")
+        maxChars = math.max(1, math.floor(tonumber(maxChars) or 1))
+        local full = prefix .. suffix
+        if #full <= maxChars then return full end
+        local tail = " | " .. suffix
+        if #tail <= maxChars then
+            local room = maxChars - #tail
+            if room > 3 then return utf8Sub(prefix, 1, room - 3) .. "..." .. tail end
+            return tail
+        end
+        if #suffix <= maxChars then return suffix end
+        return utf8Sub(suffix, 1, math.max(1, maxChars - 1)) .. "~"
     end
 
     function pc.confirm()
         local input = state.pcInput
         if not input then return end
-        local value = input.value:match("^%s*(.-)%s*$")
-        if value == "" then state.pcStatus="Enter a value"; return end
-        state.pcInput = nil
-        if input.kind == "rename" then
-            change(function() pc.active().name=utf8Sub(value,1,24) end,"Layer renamed")
+        local value = tostring(input.value or ""):match("^%s*(.-)%s*$")
+        if value == "" then
+            if input.kind == "rename" then state.pcStatus = "Enter a value"; return end
+            state.pcInput = nil
+            state.pcStatus = input.kind == "save" and "Save cancelled" or "Open cancelled"
             return
         end
-        if not value:lower():match("%.pcimg$") then value=value..".pcimg" end
+        state.pcInput = nil
+        if input.kind == "rename" then
+            change(function() pc.active().name = utf8Sub(value:gsub("[%c]", ""), 1, 24) end, "Layer renamed")
+            return
+        end
+        local path = normalizePcPath(value)
+        if not path then state.pcStatus = "Bad path"; return end
         if input.kind == "load" then
-            pc.load(value)
-        elseif fs.exists(value) and not input.confirmed then
-            state.pcInput = {kind="save",value=value,confirmed=true}
-            state.pcStatus="Enter to overwrite; Esc cancels"
+            pc.load(path)
+        elseif pcPathExists(path) and not input.confirmed then
+            local isDirP = false
+            pcall(function() isDirP = fs.isDir(path) == true end)
+            if isDirP then state.pcStatus = "Bad path"; return end
+            state.pcInput = { kind = "save", value = path, confirmed = true, replace = false }
+            state.pcStatus = "Enter to overwrite; Esc cancels"
         else
-            pc.save(value)
+            pc.save(path)
         end
     end
 
     function pc.key(k)
         if state.pcInput then
             local input = state.pcInput
-            if k == keys.escape then state.pcInput=nil; state.pcStatus="Canceled"
+            if k == keys.escape then pc.cancelInput()
             elseif k == keys.enter or k == keys.numPadEnter then pc.confirm()
             elseif k == keys.backspace then backspaceActive()
             else return false end
@@ -6487,7 +7203,7 @@ function runConsoleCommand(raw)
         state.consoleLog = {}
         return
     elseif low == "help" then
-        pushConsole("Commands: help, info, ls, time, pkg, reboot, clear, print <file|text>")
+        pushConsole("Commands: help, info, ls, time, pkg, reboot, clear, print <file|text>, print_test, rsreset, rsstate")
         pushConsole("Packages: pkg list | pkg install snake | pkg remove snake")
         pushConsole("Transfer: pkg export snake | pkg install-disk snake")
         pushConsole("Or type any Lua expression (e.g. 2+2)")
@@ -6495,8 +7211,44 @@ function runConsoleCommand(raw)
     elseif low == "pkg" or low:match("^pkg%s") then
         pkgCommand(cmd:match("^%S+%s*(.-)$"))
         return
+    elseif low == "rsreset" or low == "rsreset off" then
+        if type(RedstoneState) == "table" and type(RedstoneState.resetAll) == "function" then
+            if low == "rsreset off" then
+                local okR, resR = RedstoneState.resetAll({ autoRestore = false })
+                if okR then pushConsole("Redstone outputs reset; autoRestore disabled")
+                else pushConsole("Redstone outputs reset; autoRestore disabled (save: " .. tostring(resR) .. ")") end
+            else
+                local okR, resR = RedstoneState.resetAll()
+                if okR then pushConsole("Redstone outputs reset (all sides 0); saved state updated")
+                else pushConsole("Redstone outputs reset (all sides 0); save failed: " .. tostring(resR)) end
+            end
+        else
+            pushConsole("RedstoneState module not loaded")
+        end
+        return
+    elseif low == "rsstate" or low == "rsstatus" then
+        if type(RedstoneState) == "table" and type(RedstoneState.getSettings) == "function" then
+            local st = RedstoneState.getSettings() or {}
+            pushConsole(string.format("Redstone state: autoRestore=%s restoreBundled=%s IN=%s OUT=%s file=%s",
+                tostring(st.autoRestore ~= false), tostring(st.restoreBundled ~= false),
+                tostring(st.inSide or "back"), tostring(st.outSide or "front"), tostring(RedstoneState.FILE)))
+            if type(RedstoneState.getWarning) == "function" and RedstoneState.getWarning() then
+                pushConsole("Warning: " .. tostring(RedstoneState.getWarning()))
+            end
+        else
+            pushConsole("RedstoneState module not loaded")
+        end
+        return
     elseif low == "reboot" then
         os.reboot()
+        return
+    elseif low == "print_test" or low == "printtest" or low == "font_test" or low == "fonttest" then
+        local okT, resT = PrintService.printFontTest()
+        if okT then
+            pushConsole("Font test sheet sent to printer")
+        else
+            pushConsole(tostring(resT or "Print failed"))
+        end
         return
     elseif low == "print" or low:match("^print%s") then
         local arg = cmd:match("^%S+%s*(.-)$")
@@ -6856,6 +7608,7 @@ function clipTextToWidth(txt, maxW, sz, style)
     return utf8Sub(txt, 1, n) .. ".."
 end
 
+pcall(tickBootSpinner)
 -- 7. Содержимое активного окна
 function uniqueFilePath(path)
     local i, p = 0, path
@@ -7029,10 +7782,10 @@ function monitorGetProcesses()
         end
     end
     local aa = state.audioApp
-    if type(aa) == "table" and (aa.name or aa.status == "playing" or aa.status == "paused") and not seen["audio"] then
-        local st = (aa.status == "playing" or aa.status == "paused") and "background" or "idle"
-        add("audio_service", tostring(Design.t("audio_title")) .. (aa.name and (": " .. tostring(aa.name)) or ""), st, function()
+    if type(aa) == "table" and (aa.status == "playing" or aa.status == "paused") and not seen["audio"] then
+        add("audio_service", tostring(Design.t("audio_title")) .. (aa.name and (": " .. tostring(aa.name)) or ""), "background", function()
             if type(AudioApp) == "table" and AudioApp.stop then pcall(AudioApp.stop) end
+            if type(PixelPlayer) == "table" and PixelPlayer.stop then end
         end)
     end
     local pa = state.playerApp
@@ -7167,6 +7920,209 @@ function collectMonitorData()
     return data
 end
 
+-- Monitor Telemetry helpers: ellipsis clipping and device-list wrapping/shortening
+function monitorEllipsisGpu(text, maxW, sz, style)
+    local s = tostring(text or "")
+    maxW = tonumber(maxW) or 0
+    if maxW <= 0 then return "" end
+    if measureLabelWidth(s, sz, style) <= maxW then return s end
+    local ell = "..."
+    if measureLabelWidth(ell, sz, style) > maxW then
+        return utf8Sub(ell, 1, math.max(0, math.floor(maxW / 3)))
+    end
+    local n = utf8Len(s)
+    while n > 0 and measureLabelWidth(utf8Sub(s, 1, n) .. ell, sz, style) > maxW do
+        n = n - 1
+    end
+    return utf8Sub(s, 1, n) .. ell
+end
+
+function monitorDeviceLines(prefix, items, maxW, measure, ellFn)
+    prefix = tostring(prefix or "")
+    local lines, counts = {}, {}
+    if type(items) ~= "table" or #items == 0 then
+        lines[1] = ellFn(prefix .. tostring(Design.t("monitor_no_data") or "-"), maxW)
+        counts[1] = 0
+        return lines, counts
+    end
+    local cur = prefix
+    local cnt = 0
+    for _, raw in ipairs(items) do
+        local piece = ellFn(tostring(raw), maxW)
+        local sep = (cnt > 0) and ", " or ""
+        local cand = cur .. sep .. piece
+        if cnt > 0 and measure(cand) > maxW then
+            lines[#lines + 1] = cur
+            counts[#counts + 1] = cnt
+            cur = piece
+            cnt = 1
+        else
+            if measure(cand) > maxW then
+                if cnt == 0 and cur ~= "" and measure(cur) <= maxW then
+                    lines[#lines + 1] = cur
+                    counts[#counts + 1] = 0
+                    cur = piece
+                    cnt = 1
+                else
+                    cand = ellFn(cand, maxW)
+                    cur = cand
+                    cnt = cnt + 1
+                end
+            else
+                cur = cand
+                cnt = cnt + 1
+            end
+        end
+    end
+    if cnt > 0 then
+        lines[#lines + 1] = cur
+        counts[#counts + 1] = cnt
+    end
+    return lines, counts
+end
+
+function monitorFitDeviceLines(prefix, items, maxW, maxLines, measure, ellFn)
+    maxLines = math.max(0, math.floor(tonumber(maxLines) or 0))
+    if maxLines <= 0 then return {} end
+    local lines, counts = monitorDeviceLines(prefix, items, maxW, measure, ellFn)
+    if #lines <= maxLines then return lines end
+    local out = {}
+    local keep = math.max(0, maxLines - 1)
+    local shownItems = 0
+    for i = 1, keep do
+        out[#out + 1] = lines[i]
+        shownItems = shownItems + (counts[i] or 0)
+    end
+    local remaining = math.max(0, #(items or {}) - shownItems)
+    if remaining == 0 then remaining = #lines - keep end
+    out[#out + 1] = ellFn(string.format("... +%d more", remaining), maxW)
+    return out
+end
+
+function renderMonitorTelemetryGpu(th, cx, cy, cw, ch)
+    local md = collectMonitorData()
+    local lav = state.light and { 98, 53, 172 } or { 188, 156, 255 }
+    local cardX = cx
+    local cardW = math.max(1, cw - sp(2))
+    local innerW = math.max(8, cardW - sp(12))
+    local bottomLimit = cy + ch - sp(1)
+    local mcy = cy + sp(20)
+    if mcy > bottomLimit then return end
+    drawLabel(monitorEllipsisGpu(Design.t("monitor_title"), cardW, 9, "bold"), cx, mcy, th.accent, 9, "bold")
+    local c1Y = mcy + sp(14)
+    local gap = sp(6)
+    local c1NomH = sp(58)
+    local avail = bottomLimit - c1Y
+    local c1H, c2H = 0, 0
+    if avail >= c1NomH + gap + sp(24) then
+        c1H = c1NomH
+        c2H = bottomLimit - (c1Y + c1H + gap)
+    elseif avail > gap + sp(6) then
+        c1H = math.floor((avail - gap) * 0.45)
+        c2H = avail - gap - c1H
+    elseif avail > 0 then
+        c1H = math.min(c1NomH, math.max(0, avail - gap - 1))
+        c2H = math.max(0, avail - gap - c1H)
+    end
+    -- Card 1: system telemetry
+    if c1H > sp(4) then
+        drawBox(cardX, c1Y, cardW, c1H, sp(6), th.card, true)
+        drawBox(cardX, c1Y, cardW, c1H, sp(6), th.line, false)
+        local c1Bottom = c1Y + c1H
+        local ix = cardX + sp(6)
+        local function fits1(off, h) return c1Y + off + h <= c1Bottom - sp(1) end
+        local usedTxt = formatStorageAmount(md.usedBytes, md.totalBytes)
+        local totalTxt = formatStorageAmount(md.totalBytes, md.totalBytes)
+        local diskLine = Design.format("monitor_disk_used", usedTxt, totalTxt)
+            .. "  |  " .. Design.t("monitor_up") .. ": " .. formatUptime(md.uptime)
+        if fits1(sp(5), sp(8)) then
+            drawLabel(monitorEllipsisGpu(diskLine, innerW, 8), ix, c1Y + sp(5), th.fg, 8)
+        end
+        if fits1(sp(19), sp(7)) then
+            local barX, barY = ix, c1Y + sp(19)
+            local barW = innerW
+            local barH = math.min(sp(7), (c1Bottom - sp(1)) - barY)
+            if barH >= sp(3) then
+                drawBox(barX, barY, barW, barH, sp(3), th.bg, true)
+                drawBox(barX, barY, barW, barH, sp(3), th.line, false)
+                local ratio = 0
+                if md.totalBytes > 0 then ratio = clamp(md.usedBytes / md.totalBytes, 0, 1) end
+                local fillW = math.min(barW, math.floor(barW * ratio + 0.5))
+                if fillW > 0 then drawBox(barX, barY, math.max(1, fillW), barH, sp(3), th.accent, true) end
+            end
+        end
+        local freeTxt = formatStorageAmount(md.freeBytes, md.totalBytes)
+        local line2 = Design.t("monitor_free") .. ": " .. freeTxt
+            .. "  |  " .. Design.format("monitor_modules", md.modsLoaded, md.modsTotal)
+        if fits1(sp(32), sp(7)) then
+            drawLabel(monitorEllipsisGpu(line2, innerW, 7), ix, c1Y + sp(32), th.muted, 7)
+        end
+        local netLine = Design.t("sys_net") .. ": " .. md.netText
+            .. "  |  " .. Design.t("sys_lang") .. ": " .. (Design.getLanguage() == "en" and "EN" or "RU")
+        local netCol = (md.netLevel == "warn") and th.accent or ((md.netLevel == "none") and th.muted or th.fg)
+        if fits1(sp(45), sp(7)) then
+            drawLabel(monitorEllipsisGpu(netLine, innerW, 7), ix, c1Y + sp(45), netCol, 7)
+        end
+    end
+    -- Card 2: modem & peripherals (strictly inside window content bounds)
+    if c2H > sp(2) then
+        local c2Y = c1Y + c1H + gap
+        c2H = math.min(c2H, bottomLimit - c2Y)
+        if c2H > 0 then
+            drawBox(cardX, c2Y, cardW, c2H, sp(6), th.card, true)
+            drawBox(cardX, c2Y, cardW, c2H, sp(6), lav, false)
+            local ix = cardX + sp(6)
+            local c2Bottom = c2Y + c2H
+            local y = c2Y + sp(4)
+            local lineStep = sp(11)
+            local textH = sp(9)
+            local function fits() return y + textH <= c2Bottom - sp(2) end
+            local function row(txt, col, sz, style)
+                if not fits() then return false end
+                drawLabel(monitorEllipsisGpu(txt, innerW, sz or 7, style), ix, y, col, sz or 7, style)
+                y = y + lineStep
+                return true
+            end
+            row(Design.t("monitor_modem_title"), lav, 8, "bold")
+            local wifiTxt
+            if md.wirelessCount > 0 then
+                local kind = md.hasEnder and Design.t("monitor_modem_ender") or Design.t("monitor_modem_normal")
+                wifiTxt = Design.t("monitor_on") .. " (" .. kind .. ")"
+            else
+                wifiTxt = Design.t("monitor_off")
+            end
+            local lineA = Design.t("monitor_id") .. ": " .. tostring(md.computerId)
+                .. "  |  " .. Design.t("monitor_wireless") .. ": " .. wifiTxt
+                .. "  |  " .. Design.t("monitor_wired") .. ": " .. tostring(md.wiredCount)
+            row(lineA, th.fg, 7)
+            local distTxt = md.lastDist and string.format("%.1f", md.lastDist) or Design.t("monitor_no_data")
+            local lineB = "TX: " .. tostring(md.tx) .. "  |  RX: " .. tostring(md.rx)
+                .. "  |  " .. Design.t("monitor_last_dist") .. ": " .. distTxt
+            row(lineB, th.fg, 7)
+            local groupLine = Design.format("monitor_groups", #md.periphNames, md.speakers, md.displays, md.monitors, md.detectors)
+            row(groupLine, th.muted, 7)
+            local chTxt = (#md.channels > 0) and table.concat(md.channels, ", ") or Design.t("monitor_no_data")
+            row(Design.format("monitor_channels", chTxt), th.muted, 7)
+            -- Devices: wrap/clip within innerW; limit to available lines with "... +N more"
+            local availRows = 0
+            local yy = y
+            while yy + textH <= c2Bottom - sp(2) do
+                availRows = availRows + 1
+                yy = yy + lineStep
+            end
+            if availRows > 0 then
+                local prefix = (tostring(Design.t("monitor_periph_list") or "Devices: %s"):gsub("%%s", ""))
+                local measure = function(s) return measureLabelWidth(s, 7) end
+                local ell = function(s, w) return monitorEllipsisGpu(s, w, 7) end
+                local devLines = monitorFitDeviceLines(prefix, md.periphList, innerW, availRows, measure, ell)
+                for _, ln in ipairs(devLines) do
+                    if not row(ln, th.muted, 7) then break end
+                end
+            end
+        end
+    end
+end
+
 function getFloppySummary()
     local disk = appStore.disk()
     if not disk then return Design.t("sys_none") end
@@ -7265,6 +8221,7 @@ function renderFilesBranch(th, wx, wy, ww, wh, pad, cx, cy, cw, ch, winId, winRe
             return low:match("%.txt$") or low:match("%.md$") or low:match("%.json$")
                 or low:match("%.nfp$") or low:match("%.lua$") or low:match("%.cfg$")
                 or low:match("%.log$") or low:match("%.csv$") or low:match("%.ini$")
+                or low:match("%.pgn$")
         end
         local function isVideoName(name)
             return isVideoEntryName(name)
@@ -9053,6 +10010,7 @@ function renderSettingsBranch(th, wx, wy, ww, wh, pad, cx, cy, cw, ch, winId, wi
 end
 
 
+pcall(tickBootSpinner)
 -- ===== Фоновый аудиоплеер Audio (GPU UI) =====
 function renderAudio(th, cx, cy, cw, ch)
     local a = AudioApp and AudioApp.ensureInit and AudioApp.ensureInit() or nil
@@ -9271,6 +10229,7 @@ function renderTermAudio(tw, th, put, zone, clip, C)
     end
 end
 
+pcall(tickBootSpinner)
 -- ===== Окно быстрого запуска Run =====
 function renderRunOverlay(th)
     if not state.runOpen then return end
@@ -9546,7 +10505,7 @@ function renderWindowContent(th, wx, wy, ww, wh, winId, winRect, winIsMaximized)
         local rightW = wide and sp(112) or 0
         local bh = sp(17)
         local fg = textColor
-        local function button(label,x,y,w,h,fn,selected,toolIcon)
+        local function button(label,x,y,w,h,fn,selected,toolIcon,altFn)
             if w < 1 or h < 1 then return end
             drawBox(x,y,w,h,sp(3),selected and mixColor(card,th.accent,0.28) or card,true)
             drawBox(x,y,w,h,sp(3),selected and th.accent or lineColor,false)
@@ -9559,13 +10518,13 @@ function renderWindowContent(th, wx, wy, ww, wh, winId, winRect, winIsMaximized)
             else
                 drawCenteredLabel(label,x+w/2,y+math.max(0,math.floor((h-sp(9))/2)),fg,8,selected and "bold" or nil)
             end
-            if fn then addZone(x,y,w-1,h-1,fn) end
+            if fn then addZone(x,y,w-1,h-1,fn,altFn) end
         end
         local function row(items,x,y,w,h)
             for i,a in ipairs(items) do
                 local x1 = x + math.floor((i-1)*(w+gap)/#items)
                 local x2 = x + math.floor(i*(w+gap)/#items) - gap
-                button(a[1],x1,y,x2-x1,h,a[2],a[3])
+                button(a[1],x1,y,x2-x1,h,a[2],a[3],nil,a[4])
             end
         end
         local function layerButton(label,action)
@@ -9593,6 +10552,11 @@ function renderWindowContent(th, wx, wy, ww, wh, winId, winRect, winIsMaximized)
             end
         end
         drawBox(cx,cy,cw,ch,sp(5),dark,true)
+        -- Печать текущего активного холста (ЛКМ и ПКМ по кнопке Print)
+        local function printNow()
+            local okP, msgP = doPrintPhotoCraft()
+            state.pcStatus = tostring(msgP or (okP and "Printed" or "Print failed"))
+        end
         local menus = {
             {"New",pc.new},
             {wide and "Save..." or "Save",function() pc.pathPrompt("save") end},
@@ -9603,10 +10567,7 @@ function renderWindowContent(th, wx, wy, ww, wh, winId, winRect, winIsMaximized)
             {tostring(state.pcBrushSize).."px",nil,true},
             {"+",function() pc.brush(1) end},
             {"RGB",function() pc.openPicker() end},
-            {wide and "Print" or "Prt",function()
-                local okP, msgP = doPrintPhotoCraft()
-                state.pcStatus = tostring(msgP or (okP and "Printed" or "Print failed"))
-            end},
+            {wide and "Print" or "Prt",printNow,nil,printNow},
         }
         if not wide then menus[#menus+1]={"Lyr",function() pc.finish(); state.pcLayersOpen=not state.pcLayersOpen end,state.pcLayersOpen} end
         row(menus,cx,cy,cw,bh)
@@ -9706,8 +10667,11 @@ function renderWindowContent(th, wx, wy, ww, wh, winId, winRect, winIsMaximized)
                     end)
             end
         end
-        local status = toolName.." "..state.pcBrushSize.."px | "..pc.active().name.." | "..pc.currentHex().." | "..state.pcStatus
-        drawLabel(shorten(status,cw-gap*2),cx+gap,cy+ch-statusH+sp(4),muted,8)
+        local statusW = cw - gap * 2
+        local statusMax = math.max(8, math.floor(statusW / math.max(5, sp(5))))
+        local statusPre = toolName.." "..state.pcBrushSize.."px | "..pc.active().name.." | "..pc.currentHex().." "
+        local status = pc.statusLine(statusPre, tostring(state.pcStatus or ""), statusMax)
+        drawLabel(status,cx+gap,cy+ch-statusH+sp(4),muted,8)
         if state.pcPickerOpen then
             addZone(cx,cy,cw,ch,function() end)
             local live = pc.pickerLiveColor()
@@ -9771,7 +10735,7 @@ function renderWindowContent(th, wx, wy, ww, wh, winId, winRect, winIsMaximized)
             addZone(cx,cy,cw,ch,function() end)
             drawLabel(label,mx+gap,my+gap,fg,9,"bold")
             drawLabel(input.value,mx+gap,my+sp(19),input.replace and th.accent or fg,9)
-            row({{"OK",pc.confirm},{"KB",function() toggleKb() end},{"Cancel",function() state.pcInput=nil end}},mx+gap,my+sp(38),mw-2*gap,bh)
+            row({{"OK",pc.confirm},{"KB",function() toggleKb() end},{"Cancel",function() pc.cancelInput() end}},mx+gap,my+sp(38),mw-2*gap,bh)
         end
 
     elseif id == "chat" then
@@ -9966,12 +10930,20 @@ function renderWindowContent(th, wx, wy, ww, wh, winId, winRect, winIsMaximized)
         renderVideoBranch(th, wx, wy, ww, wh, pad, cx, cy, cw, ch, winId, winRect, winIsMaximized)
     elseif type(PixelPlayer) == "table" and PixelPlayer.isApp(id) then
         PixelPlayer.render(th, cx, cy, cw, ch)
+    elseif type(Asksis) == "table" and type(Asksis.isApp) == "function" and Asksis.isApp(id) then
+        Asksis.render(th, cx, cy, cw, ch)
     elseif Vista.isApp(id) then
         Vista.render(id, th, cx, cy, cw, ch)
     elseif Minions.isApp(id) then
         Minions.render(id, th, cx, cy, cw, ch)
     elseif ExtApps.isApp(id) then
         ExtApps.render(id, th, cx, cy, cw, ch)
+
+    elseif type(Chess) == "table" and type(Chess.isApp) == "function" and Chess.isApp(id) then
+        Chess.render(th, cx, cy, cw, ch)
+
+    elseif type(Axion) == "table" and type(Axion.isApp) == "function" and Axion.isApp(id) then
+        Axion.render(th, cx, cy, cw, ch)
 
     elseif axisGames.isApp(id) then
         axisGames.draw(id, th, cx, cy, cw, ch)
@@ -9997,6 +10969,7 @@ function renderWindowContent(th, wx, wy, ww, wh, winId, winRect, winIsMaximized)
                     break
                 end
             end
+            notifyRedstoneSettingsChanged()
             syncRedstoneGate()
         end)
 
@@ -10010,6 +10983,7 @@ function renderWindowContent(th, wx, wy, ww, wh, winId, winRect, winIsMaximized)
                     break
                 end
             end
+            notifyRedstoneSettingsChanged()
             syncRedstoneGate()
         end)
 
@@ -10420,6 +11394,7 @@ function renderVirtualKeyboard(th, kbY, kbH)
     end
 end
 
+pcall(tickBootSpinner)
 -- 8. Главный рендер рабочего стола Axis 1
 function renderHelpOverlay(th)
     local lines = {
@@ -10529,7 +11504,7 @@ function activateSelectedFile()
         state.filesStatus = Design.format("bg_file", item.name)
     elseif low:match("%.txt$") or low:match("%.md$") or low:match("%.nfp$") or low:match("%.json$")
         or low:match("%.lua$") or low:match("%.cfg$") or low:match("%.log$")
-        or low:match("%.csv$") or low:match("%.ini$") then
+        or low:match("%.csv$") or low:match("%.ini$") or low:match("%.pgn$") then
         local okR, fh = pcall(fs.open, item.full, "r")
         if okR and fh then
             local txt = fh.readAll() or ""
@@ -10544,18 +11519,26 @@ end
 function handleKey(k, held)
     if k == nil then return false end
     if state.suppressSpaceChar and k ~= keys.space then state.suppressSpaceChar = false end
+    if state.suppressVChar then
+        local ctrlNow = (state.ctrlDown == true) or (state.mods and state.mods.ctrl == true)
+        if k ~= keys.v or not ctrlNow then state.suppressVChar = false end
+    end
 
     -- Minions: левый Shift в ручном режиме дрона — команда "down"
     if not held and k == keys.leftShift and state.activeWin and Minions.isApp(state.activeWin) then
         if Minions.key(state.activeWin, k, held) then return true end
     end
 
-    -- Модификаторы
+    -- Модификаторы (ctrlDown / shiftDown для разделения Ctrl+V и Ctrl+Shift+V)
     if k == keys.leftShift or k == keys.rightShift then
+        if k == keys.leftShift then state.shiftLeftDown = true else state.shiftRightDown = true end
+        state.shiftDown = true
         state.mods.shift = true
         if checkLayoutCombo() then return true end
         return false
     elseif k == keys.leftCtrl or k == keys.rightCtrl then
+        if k == keys.leftCtrl then state.ctrlLeftDown = true else state.ctrlRightDown = true end
+        state.ctrlDown = true
         state.mods.ctrl = true
         return false
     elseif k == keys.leftAlt or k == keys.rightAlt then
@@ -10563,6 +11546,10 @@ function handleKey(k, held)
         if checkLayoutCombo() then return true end
         return false
     end
+
+    -- Разделение вставки: Ctrl+V — внутренний буфер Axis OS, Ctrl+Shift+V — системный paste.
+    -- Обрабатывается до оверлеев (RunWin/лаунчер/поля), чтобы работать во всех полях ввода.
+    if not (state.mods and state.mods.alt) and k == keys.v and axisHandlePasteKey(k, held) then return true end
 
     if state.runOpen then
         if type(RunWin) == "table" and RunWin.handleKey and RunWin.handleKey(k, held) then return true end
@@ -10649,7 +11636,7 @@ function handleKey(k, held)
     local ctrl = state.mods.ctrl
     local alt = state.mods.alt
 
-    -- Текстовый ввод: Ctrl+A/C/X/V и Shift+Space (EN/RU) в Notes / Chat / Console
+    -- Текстовый ввод: Ctrl+A/C/X и Shift+Space (EN/RU) в Notes / Chat / Console
     if not alt and textInputHotkey(k, held) then return true end
 
     -- Глобальные горячие клавиши (повторы удержания игнорируются)
@@ -10681,6 +11668,12 @@ function handleKey(k, held)
             openApp("settings")
         end
         return true
+    end
+    if state.activeWin and type(Asksis) == "table" and Asksis.isApp(state.activeWin) and not state.startOpen and type(Asksis.key) == "function" then
+        if Asksis.key(k, held) then return true end
+    end
+    if state.activeWin and type(Axion) == "table" and type(Axion.isApp) == "function" and Axion.isApp(state.activeWin) and not state.startOpen and type(Axion.key) == "function" then
+        if Axion.key(k, held) then return true end
     end
     if ctrl and not alt and k == keys.r then
         if not held then if type(RunWin) == "table" and RunWin.open then RunWin.open() end end
@@ -11298,17 +12291,23 @@ function handleKey(k, held)
 end
 
 function handleKeyUp(k)
+    if type(Axion) == "table" and type(Axion.keyUp) == "function" then pcall(Axion.keyUp, k) end
     if k == keys.leftShift or k == keys.rightShift then
-        state.mods.shift = false
+        if k == keys.leftShift then state.shiftLeftDown = false else state.shiftRightDown = false end
+        state.shiftDown = (state.shiftLeftDown == true) or (state.shiftRightDown == true)
+        state.mods.shift = state.shiftDown
         state.mods.layoutComboLatch = false
     elseif k == keys.leftCtrl or k == keys.rightCtrl then
-        state.mods.ctrl = false
+        if k == keys.leftCtrl then state.ctrlLeftDown = false else state.ctrlRightDown = false end
+        state.ctrlDown = (state.ctrlLeftDown == true) or (state.ctrlRightDown == true)
+        state.mods.ctrl = state.ctrlDown
     elseif k == keys.leftAlt or k == keys.rightAlt then
         state.mods.alt = false
         state.mods.layoutComboLatch = false
     end
 end
 
+pcall(tickBootSpinner)
 -- ===== Новый рабочий стол: ярлыки, папки лаунчера, контекстные меню, ресайз окон, док =====
 
 function B64Chunk(data)
@@ -12148,22 +13147,6 @@ function renderLauncher(th, headH, dockBottom)
     drawBox(setCx - btnD / 2, btnCy - btnD / 2, btnD, btnD, btnD / 2, th.card, true)
     drawBox(setCx - btnD / 2, btnCy - btnD / 2, btnD, btnD, btnD / 2, th.line, false)
     drawVectorIcon("settings", setCx, btnCy, sp(14), th.muted, th.card)
-    -- Кнопка Run в меню Пуск
-    do
-        local runLbl = Design.t("run_title")
-        local rw = clamp(measureLabelWidth(runLbl, 6) + sp(10), sp(24), sp(42))
-        local runCx = setCx + sp(36)
-        if runCx + rw / 2 <= logoCx - logoD / 2 - sp(3) and runCx - rw / 2 >= setCx + btnD / 2 + sp(2) then
-            drawBox(runCx - rw / 2, btnCy - sp(9), rw, sp(18), sp(4), th.card, true)
-            drawBox(runCx - rw / 2, btnCy - sp(9), rw, sp(18), sp(4), th.line, false)
-            drawCenteredLabel(clipTextToWidth(runLbl, rw - sp(4), 6), runCx, btnCy - sp(4), th.accent, 6, "bold")
-            addZone(runCx - rw / 2, btnCy - sp(10), rw, sp(20), function()
-                state.startOpen = false
-                resetLauncherScroll()
-                if RunWin and RunWin.open then RunWin.open() end
-            end)
-        end
-    end
     addZone(setCx - btnD / 2 - sp(2), btnCy - btnD / 2 - sp(2), btnD + sp(4), btnD + sp(4), function()
         state.startOpen = false
         state.launcherFolder = nil
@@ -12431,6 +13414,14 @@ function computeSnapTarget(gx, gy, forcePocket)
         end
         return "full", { x = x, y = y, w = w, h = h }, scr
     end
+    -- GPU desktop snap works in the usable workspace below the top bar and above the dock
+    if not isTermBridge then
+        local topPad = sp(28) + sp(2)
+        local bottomPad = sp(44) + sp(2)
+        if h - topPad - bottomPad >= sp(60) then
+            x, y, w, h = x, y + topPad, w, h - topPad - bottomPad
+        end
+    end
     local minD = math.min(w, h)
     local sideT = math.max(4, math.min(10, math.floor(minD * 0.025)))
     local topT = sideT
@@ -12478,6 +13469,13 @@ function snapWindowToZone(winId, zone, monitor)
     if not scr then return false end
     local v = screenViewportRect(scr)
     local x, y, w, h = v.x, v.y, v.w, v.h
+    if not isTermBridge and not ((pocket ~= nil) or pocketDevice) then
+        local topPad = sp(28) + sp(2)
+        local bottomPad = sp(44) + sp(2)
+        if h - topPad - bottomPad >= sp(60) then
+            y, h = y + topPad, h - topPad - bottomPad
+        end
+    end
     local hw, hh = math.floor(w / 2), math.floor(h / 2)
     local rect
     if zone == "left" then rect = { x = x, y = y, w = hw, h = h }
@@ -13458,6 +14456,10 @@ function renderDesktopFrame()
         if state.runOpen then
             renderRunOverlay(th)
         end
+        -- Системные toast-уведомления (приглашения Chess приходят даже при закрытом окне)
+        if #getNotifications() > 0 then
+            renderNotificationsGpu(th)
+        end
     end
 
     -- Подсветка зоны привязки при перетаскивании/переносе окна
@@ -13724,6 +14726,7 @@ function redrawAfterEvent()
     renderFrame()
 end
 
+pcall(tickBootSpinner)
 -- 8.7 Текстовый UI для терминального режима (Pocket Computer / компьютер без DirectGPU)
 -- Отрисовка по ячейкам терминала: аккуратные панели, цвета, компактные окна приложений.
 renderTermFrame = function()
@@ -13749,20 +14752,23 @@ renderTermFrame = function()
     end
 
     local function put(x, y, text, fg, bg)
-        TermBackend:termWrite(x, y, tostring(text or ""), fg or C.fg, bg)
+        TermBackend:termWrite(x, y, termSafe(tostring(text or "")), fg or C.fg, bg)
     end
 
     local function utf8Slice(s, i, j)
         return utf8Sub(s, i, j)
     end
 
+    -- В termBackend/Pocket весь текст сначала проходит termSafe (ASCII-транслит),
+    -- поэтому ширина/обрезка считаются уже по безопасной строке (1 байт = 1 клетка).
     local function clip(s, w)
-        s = tostring(s or "")
-        w = math.max(0, w)
-        if utf8Len(s) <= w then return s end
-        if w <= 1 then return utf8Sub(s, 1, w) end
-        return utf8Sub(s, 1, w - 1) .. "~"
+        s = termSafe(s)
+        w = math.max(0, math.floor(tonumber(w) or 0))
+        if #s <= w then return s end
+        if w <= 1 then return s:sub(1, w) end
+        return s:sub(1, w - 1) .. "~"
     end
+    local function tlen(s) return #termSafe(s) end
 
     -- Терминальное однострочное поле с UTF-8 курсором (_ в конце / | в месте вставки),
     -- спокойным миганием 0.55 с, выделением и горизонтальной прокруткой.
@@ -13781,7 +14787,7 @@ renderTermFrame = function()
             if showCursor then
                 local clipped = ph ~= "" and clip(ph, math.max(0, width - 1)) or ""
                 if clipped ~= "" then put(x, row, clipped, C.muted, bg) end
-                local cx = x + math.min(width - 1, utf8Len(clipped))
+                local cx = x + math.min(width - 1, tlen(clipped))
                 if cx >= x and cx <= x + width - 1 then put(cx, row, "_", C.accent, bg) end
             elseif ph ~= "" then
                 put(x, row, clip(ph, width), C.muted, bg)
@@ -13808,9 +14814,14 @@ renderTermFrame = function()
             elseif selS and origIdx and origIdx >= selS and origIdx < selE then
                 fg, cbg = C.bg, C.accent
             end
-            put(x + col, row, ch, fg, cbg)
-            col = col + 1
-            return true
+            local txt = termSafe(ch)
+            if txt == "" then txt = " " end
+            local avail = width - col
+            local truncated = false
+            if #txt > avail then txt = txt:sub(1, avail); truncated = true end
+            put(x + col, row, txt, fg, cbg)
+            col = col + #txt
+            return not truncated
         end
         for i = scroll, n do
             if showCursor and cursor == i then
@@ -13824,8 +14835,8 @@ renderTermFrame = function()
     end
 
     local function centerPut(y, text, fg, bg)
-        local s = tostring(text or "")
-        local x = math.max(1, math.floor((tw - utf8Len(s)) / 2) + 1)
+        local s = termSafe(text)
+        local x = math.max(1, math.floor((tw - #s) / 2) + 1)
         put(x, y, s, fg, bg)
         return x
     end
@@ -13883,7 +14894,7 @@ renderTermFrame = function()
         end
         rx = rx - #sig - 1
         put(rx, 1, sig, sigCol)
-        local stTxt = Design.t(online and "status_online" or "status_offline")
+        local stTxt = termSafe(Design.t(online and "status_online" or "status_offline"))
         local stX = rx - #stTxt - 1
         if stX > 14 then
             put(stX, 1, stTxt, online and C.fg or C.muted)
@@ -13900,8 +14911,8 @@ renderTermFrame = function()
             end
         end
         local clock = formatClock()
-        local cx = math.floor((tw - utf8Len(clock)) / 2) + 1
-        if cx + utf8Len(clock) - 1 < rx - 1 and cx > 12 then
+        local cx = math.floor((tw - tlen(clock)) / 2) + 1
+        if cx + tlen(clock) - 1 < rx - 1 and cx > 12 then
             put(cx, 1, clock, C.fg)
         end
     end
@@ -13992,9 +15003,9 @@ renderTermFrame = function()
         local yHead = top + 2
         put(innerX + 1, yHead, Design.t("recent"), C.muted, C.panel)
         local plus = Design.t("plus_folder")
-        local px = tw - utf8Len(plus)
+        local px = tw - tlen(plus)
         put(px, yHead, plus, C.accent, C.panel)
-        zone(px - 1, yHead, utf8Len(plus) + 2, 1, function()
+        zone(px - 1, yHead, tlen(plus) + 2, 1, function()
             state.startOpen = false
             state.launcherSearch = ""
             openApp("system")
@@ -14023,7 +15034,7 @@ renderTermFrame = function()
             if selected then fill(cx0, iy, cellW, 2, C.card) end
             put(tx, iy, token, C.accent, bg)
             local lbl = clip(termLabel(app.id), math.max(1, cellW - 1))
-            local lx = cx0 + math.max(0, math.floor((cellW - utf8Len(lbl)) / 2))
+            local lx = cx0 + math.max(0, math.floor((cellW - tlen(lbl)) / 2))
             put(lx, ly, lbl, selected and C.accent or C.fg, bg)
             zone(cx0, iy, cellW, 2, function()
                 state.launcherSearch = ""
@@ -14077,14 +15088,6 @@ renderTermFrame = function()
             state.startOpen = false
             openApp("settings")
         end)
-        local runTok = ">_"
-        if lx + #setTok + 1 + #runTok <= tw then
-            put(lx + #setTok + 2, fy, runTok, C.muted, C.panel)
-            zone(lx + #setTok + 1, fy, #runTok + 2, 1, function()
-                state.startOpen = false
-                if RunWin and RunWin.open then RunWin.open() end
-            end)
-        end
         local cx = math.max(1, math.floor((tw - #logo) / 2) + 1)
         put(cx, fy, logo, C.accent, C.card)
         zone(cx - 1, fy, #logo + 2, 1, function() state.startOpen = false end)
@@ -14186,15 +15189,10 @@ renderTermFrame = function()
         local lines = {}
         local limit = math.max(6, tw - 2)
         local function wrap(raw, col)
-            raw = tostring(raw or ""):gsub("%s+", " ")
-            while utf8Len(raw) > limit do
-                local chars = utf8Chars(raw)
-                local cut = limit
-                for i = limit, math.max(2, math.floor(limit / 2)), -1 do
-                    if chars[i] == " " then cut = i - 1 break end
-                end
-                lines[#lines + 1] = { text = table.concat(chars, "", 1, cut), color = col }
-                raw = table.concat(chars, "", cut + 1):gsub("^%s+", "")
+            raw = termSafe(raw)
+            while #raw > limit do
+                lines[#lines + 1] = { text = raw:sub(1, limit), color = col }
+                raw = raw:sub(limit + 1)
             end
             lines[#lines + 1] = { text = raw, color = col }
         end
@@ -14334,6 +15332,14 @@ renderTermFrame = function()
                 elseif item.name:lower():match("%.pcimg$") then
                     pc.load(item.full)
                     openApp("photocraft")
+                elseif item.name:lower():match("%.pgn$") or item.name:lower():match("%.txt$") or item.name:lower():match("%.md$") then
+                    local okR, data = pcall(fs.open, item.full, "r")
+                    if okR and data then
+                        local txt = data.readAll() or ""
+                        data.close()
+                        state.noteText = txt
+                        openApp("notes")
+                    end
                 end
             end)
         end
@@ -14421,7 +15427,7 @@ renderTermFrame = function()
         local limit = math.max(6, tw - 2)
         local function wrap(raw, col)
             raw = tostring(raw or "")
-            while utf8Len(raw) > limit do
+            while tlen(raw) > limit do
                 lines[#lines + 1] = { text = utf8Sub(raw, 1, limit), color = col }
                 raw = utf8Sub(raw, limit + 1)
             end
@@ -14654,7 +15660,7 @@ renderTermFrame = function()
     end
 
     local function termSettings()
-        local function wlen(s) return utf8Len(s) end
+        local function wlen(s) return #termSafe(s) end
         local tabDefs = {
             { id = "appearance", label = Design.t("tab_style_term") },
             { id = "desktop",    label = Design.t("tab_screen_term") },
@@ -14662,14 +15668,22 @@ renderTermFrame = function()
             { id = "keyboard",   label = Design.t("tab_keyboard") },
             { id = "about",      label = Design.t("tab_about_term") },
         }
+        local tabShort = (Design.getLanguage() == "ru")
+            and { appearance = "Stil", desktop = "Ekr", apps = "Pril", keyboard = "Keys", about = "Info" }
+            or  { appearance = "Styl", desktop = "Scrn", apps = "Apps", keyboard = "Keys", about = "About" }
         local tabW = math.floor(tw / 5)
         for i, tdef in ipairs(tabDefs) do
             local tx = 1 + (i - 1) * tabW
             local act = state.settingsTab == tdef.id
             local bg = act and C.card or C.panel
             fill(tx, 3, tabW, 1, bg)
-            local lx = tx + math.max(0, math.floor((tabW - wlen(tdef.label)) / 2))
-            put(lx, 3, tdef.label, act and C.accent or C.muted, bg)
+            local maxLbl = tabW
+            if tabW <= 5 and tdef.id ~= "about" then maxLbl = math.max(1, tabW - 1) end
+            local lbl = termSafe(tdef.label)
+            if #lbl > maxLbl then lbl = termSafe(tabShort[tdef.id] or lbl) end
+            if #lbl > maxLbl then lbl = lbl:sub(1, maxLbl) end
+            local lx = tx + math.max(0, math.floor((tabW - #lbl) / 2))
+            put(lx, 3, lbl, act and C.accent or C.muted, bg)
             zone(tx, 3, tabW, 1, function()
                 state.settingsTab = tdef.id
                 state.settingsScroll = 0
@@ -14757,8 +15771,8 @@ renderTermFrame = function()
             local titleTxt = Design.t("screen_title")
             local titleW = math.max(1, tw - 3)
             put(2, 4, clip(titleTxt, titleW), C.accent, C.panel)
-            local gpuLen = utf8Len(gpuTxt)
-            local gpuX = math.max(2 + math.min(utf8Len(titleTxt), titleW) + 1, tw - gpuLen + 1)
+            local gpuLen = tlen(gpuTxt)
+            local gpuX = math.max(2 + math.min(tlen(titleTxt), titleW) + 1, tw - gpuLen + 1)
             if gpuLen > 0 and gpuX + gpuLen - 1 <= tw then
                 put(gpuX, 4, gpuTxt, gpuAvailTerm and C.fg or C.muted, C.panel)
                 if gpuAvailTerm then
@@ -14811,10 +15825,10 @@ renderTermFrame = function()
             put(2, 11, clip("1.." .. tostring(MAX_DISPLAYS) .. " = screens", tw - 2), C.muted, C.bg)
             local idTok = "[" .. Design.t("screen_identify") .. "]"
             put(2, 12, clip(idTok, tw - 2), C.accent, C.bg)
-            zone(2, 12, math.min(utf8Len(idTok), tw - 2), 1, function() startScreenIdentify() end)
+            zone(2, 12, math.min(tlen(idTok), tw - 2), 1, function() startScreenIdentify() end)
             local mpTok = "[" .. Design.t("screen_make_primary") .. "]"
             put(2, 13, clip(mpTok, tw - 2), C.fg, C.bg)
-            zone(2, 13, math.min(utf8Len(mpTok), tw - 2), 1, function()
+            zone(2, 13, math.min(tlen(mpTok), tw - 2), 1, function()
                 makeSelectedPrimary()
             end)
             local idleVal = tonumber(state.renderIdleSec) or 0
@@ -14822,7 +15836,7 @@ renderTermFrame = function()
                 or idleVal == 300 and Design.t("idle_5m") or Design.t("idle_never")
             local idleTxt = Design.t("idle_title") .. ": " .. idleLabel
             put(2, 14, clip(idleTxt, tw - 2), C.fg, C.bg)
-            zone(2, 14, math.min(utf8Len(idleTxt), tw - 2), 1, function()
+            zone(2, 14, math.min(tlen(idleTxt), tw - 2), 1, function()
                 local cur = tonumber(state.renderIdleSec) or 0
                 local nxt = (cur == 0) and 120 or (cur == 120 and 300 or 0)
                 state.renderIdleSec = nxt
@@ -14935,6 +15949,12 @@ renderTermFrame = function()
 
         elseif state.settingsTab == "keyboard" then
             put(2, y0, clip(Design.t("kb_settings_title"), tw - 2), C.fg)
+            local function termLayoutName(lay, kid)
+                local id = tostring(kid or (lay and lay.id) or ""):lower()
+                if id == "ru" then return "Russian" end
+                if id == "en" then return "English" end
+                return termSafe(Design.t((lay and lay.titleKey) or "kb_layout_en"))
+            end
             local ids = kbEnabledIds()
             local ky = y0 + 2
             for _, kid in ipairs(KeyLayouts.order) do
@@ -14944,14 +15964,16 @@ renderTermFrame = function()
                     for _, v in ipairs(ids) do if v == kid then on = true end end
                     local tok = "[" .. lay.code .. "]"
                     put(2, ky, tok, on and C.accent or C.muted, on and C.card or nil)
-                    put(2 + #tok + 1, ky, clip(Design.t(lay.titleKey or "kb_layout_en"), math.max(4, tw - 16)), C.fg)
+                    put(2 + #tok + 1, ky, clip(termLayoutName(lay, kid), math.max(4, tw - 16)), C.fg)
                     put(tw - 4, ky, on and "[on]" or "[--]", on and C.accent or C.muted)
                     zone(1, ky, tw, 1, function() kbToggleLayout(kid) end)
                     ky = ky + 2
                 end
             end
             local curLay = kbCurrent()
-            if ky <= th - 2 then put(2, ky, clip(Design.format("kb_current", curLay.title), tw - 2), C.muted) end
+            if ky <= th - 2 then
+                put(2, ky, clip(Design.format("kb_current", termLayoutName(curLay, kbCurrentId())), tw - 2), C.muted)
+            end
             if state.settingsError and state.settingsError ~= "" and ky + 1 <= th - 1 then
                 put(2, ky + 1, clip(state.settingsError, tw - 2), C.accent)
             end
@@ -15150,11 +16172,13 @@ renderTermFrame = function()
         put(2, 6, "[Cycle IN]", C.muted)
         zone(2, 6, 10, 1, function()
             state.rsInSide = cycleSide(state.rsInSide)
+            notifyRedstoneSettingsChanged()
             syncRedstoneGate()
         end)
         put(14, 6, "[Cycle OUT]", C.muted)
         zone(14, 6, 11, 1, function()
             state.rsOutSide = cycleSide(state.rsOutSide)
+            notifyRedstoneSettingsChanged()
             syncRedstoneGate()
         end)
         local y = 8
@@ -15215,10 +16239,10 @@ renderTermFrame = function()
 
         -- Статус-строка
         local toolName = Design.t("pc_tool_" .. tostring(state.pcTool))
-        local stat = toolName .. " " .. tostring(state.pcBrushSize) .. "px " .. pc.currentHex() ..
-            " | " .. tostring(state.pcStatus)
+        local statPre = toolName .. " " .. tostring(state.pcBrushSize) .. "px " .. pc.currentHex() .. " "
+        local stat = pc.statusLine(statPre, tostring(state.pcStatus or ""), tw)
         fill(1, hudRow, tw, 1, C.panel)
-        put(1, hudRow, clip(stat, tw), C.fg, C.panel)
+        put(1, hudRow, stat, C.fg, C.panel)
 
         -- Панель инструментов [B][E][L][R][O][F][P]
         local toolDefs = {
@@ -15295,13 +16319,13 @@ renderTermFrame = function()
                 if v > 0 and pal[v] then
                     local hex = pcTermHexCode(v)
                     if textMode then
-                        put(x, row, "■", hex, C.bg)
+                        put(x, row, "#", hex, C.bg)
                     else
                         put(x, row, " ", hex, hex)
                     end
                 else
                     if textMode then
-                        put(x, row, "·", C.line, C.bg)
+                        put(x, row, ".", C.line, C.bg)
                     else
                         put(x, row, " ", C.fg, C.bg)
                     end
@@ -15328,10 +16352,10 @@ renderTermFrame = function()
         -- Нижняя панель действий
         fill(1, btnRow, tw, 1, C.panel)
         local bx = 1
-        local function actBtn(tok, fn, col)
+        local function actBtn(tok, fn, col, altFn)
             if bx + #tok - 1 > tw then return end
             put(bx, btnRow, tok, col or C.accent, C.panel)
-            zone(bx, btnRow, #tok, 1, fn)
+            zone(bx, btnRow, #tok, 1, fn, altFn)
             bx = bx + #tok
         end
         actBtn("[Clr]", function()
@@ -15341,10 +16365,11 @@ renderTermFrame = function()
         end)
         actBtn("[Save]", function() pc.pathPrompt("save") end)
         actBtn("[Open]", function() pc.pathPrompt("load") end)
-        actBtn("[Prn]", function()
+        local function termPrintNow()
             local okP, msgP = doPrintPhotoCraft()
             state.pcStatus = tostring(msgP or (okP and "Printed" or "Print failed"))
-        end)
+        end
+        actBtn("[Prn]", termPrintNow, nil, termPrintNow)
         if bx + 5 <= tw then
             put(bx, btnRow, clip("Arrows:pan", tw - bx + 1), C.muted, C.panel)
         end
@@ -15375,10 +16400,7 @@ renderTermFrame = function()
             zone(okX, my + 4, #okTok, 1, function() pc.confirm() end)
             local cancelX = okX + #okTok + 1
             put(cancelX, my + 4, cancelTok, C.muted, C.panel)
-            zone(cancelX, my + 4, #cancelTok, 1, function()
-                state.pcInput = nil
-                state.pcStatus = "Canceled"
-            end)
+            zone(cancelX, my + 4, #cancelTok, 1, function() pc.cancelInput() end)
         end
 
         -- Модальный Color Picker (RGB + HEX + превью)
@@ -15430,10 +16452,10 @@ renderTermFrame = function()
             local applyTok, cancelTok = "[" .. Design.t("menu_apply") .. "]", "[" .. Design.t("btn_cancel") .. "]"
             local apX = mx + 2
             put(apX, my + 7, applyTok, C.accent, C.panel)
-            zone(apX, my + 7, utf8Len(applyTok), 1, function() pc.pickerApply() end)
-            local caX = apX + utf8Len(applyTok) + 1
+            zone(apX, my + 7, tlen(applyTok), 1, function() pc.pickerApply() end)
+            local caX = apX + tlen(applyTok) + 1
             put(caX, my + 7, cancelTok, C.muted, C.panel)
-            zone(caX, my + 7, utf8Len(cancelTok), 1, function() pc.pickerCancel() end)
+            zone(caX, my + 7, tlen(cancelTok), 1, function() pc.pickerCancel() end)
             put(mx + 2, my + 8, clip("Tab:field Enter:OK Esc", mw - 4), C.muted, C.panel)
         end
     end
@@ -15579,8 +16601,17 @@ renderTermFrame = function()
         elseif winId == "audio" then renderTermAudio(tw, th, put, zone, clip, C)
         elseif winId == "photocraft" then termPhoto()
         elseif winId == "video" then termVideo()
+        elseif type(Asksis) == "table" and type(Asksis.isApp) == "function" and Asksis.isApp(winId) then
+            Asksis.renderTerm(tw, th, put, zone, clip, C)
         elseif type(PixelPlayer) == "table" and PixelPlayer.isApp(winId) then
             PixelPlayer.renderTerm(tw, th, put, zone, clip, C)
+        elseif type(Chess) == "table" and type(Chess.isApp) == "function" and Chess.isApp(winId) then
+            Chess.renderTerm(tw, th, put, zone, clip, C)
+        elseif type(Axion) == "table" and type(Axion.isApp) == "function" and Axion.isApp(winId) then
+            -- Axion обычно рисуется в полноэкранном режиме; здесь — краткая карточка,
+            -- когда поверх открыт лаунчер/справка.
+            put(2, 4, "AXION", C.accent)
+            put(2, 6, clip("Falling blocks - close overlay to play", tw - 4), C.muted)
         elseif ExtApps.isApp(winId) then
             local lines = ExtApps.termLines(winId)
             local yy = 4
@@ -15687,12 +16718,14 @@ renderTermFrame = function()
             local x = math.max(1, math.floor((tw - total) / 2) + 1)
             for i, k in ipairs(rKeys) do
                 local w = widths[i]
+                local keyTxt = termSafe(k)
+                if #keyTxt > w then keyTxt = keyTxt:sub(1, w) end
                 if k == "SPACE" then
                     put(x, y, clip("[  ]", w), C.muted, C.card)
                 elseif lastRow then
-                    put(x, y, clip(k, w), (k == "OK" or k == "X") and C.accent or C.fg, C.card)
+                    put(x, y, clip(keyTxt, w), (k == "OK" or k == "X") and C.accent or C.fg, C.card)
                 else
-                    put(x, y, clip(k, w), k == "BS" and C.accent or C.fg, C.panel)
+                    put(x, y, clip(keyTxt, w), k == "BS" and C.accent or C.fg, C.panel)
                 end
                 local key = k
                 zone(x, y, w, 1, function()
@@ -15722,6 +16755,8 @@ renderTermFrame = function()
                             ExtApps.submit(state.activeWin)
                         elseif state.activeWin and Store and Store.isUserApp and Store.isUserApp(state.activeWin) then
                             if Store.postEvent then Store.postEvent(state.activeWin, "key", keys.enter) end
+                        elseif state.activeWin and type(Asksis) == "table" and Asksis.isApp(state.activeWin) then
+                            Asksis.submit()
                         else
                             state.kbOpen = false
                         end
@@ -15745,6 +16780,14 @@ renderTermFrame = function()
         local v = screenViewportRect(scr)
         local cxw, cyw = r.x + r.w / 2, r.y + r.h / 2
         return cxw >= v.x and cxw <= v.x + v.w and cyw >= v.y and cyw <= v.y + v.h
+    end
+    -- Axion: полноэкранный term-режим (стакан 10x18 + панель), строго без gpu.*
+    if state.activeWin == "axion" and type(Axion) == "table" and type(Axion.isApp) == "function" and Axion.isApp("axion")
+        and not state.startOpen and not state.helpOpen and not state.layoutMenu and not state.volumeOpen and not state.context then
+        if type(Axion.renderTerm) == "function" then pcall(Axion.renderTerm, tw, thFull, put, zone, clip, C) end
+        if type(renderTermNotifications) == "function" then pcall(renderTermNotifications, tw, thFull, put, zone, clip, C) end
+        TermBackend:present()
+        return
     end
     local showWin = termWindowOnThisScreen()
     drawTopBar()
@@ -15833,17 +16876,17 @@ renderTermFrame = function()
         local y2 = clamp(math.floor((pr.y + pr.h - 1 - vy) / 9) + 1, 2, math.max(2, th - 1))
         if x2 > x1 and y2 > y1 then
             for x = x1 + 1, x2 - 1 do
-                TermBackend:termSet(x, y1, "─", C.accent, C.panel)
-                TermBackend:termSet(x, y2, "─", C.accent, C.panel)
+                TermBackend:termSet(x, y1, "-", C.accent, C.panel)
+                TermBackend:termSet(x, y2, "-", C.accent, C.panel)
             end
             for y = y1 + 1, y2 - 1 do
-                TermBackend:termSet(x1, y, "│", C.accent, C.panel)
-                TermBackend:termSet(x2, y, "│", C.accent, C.panel)
+                TermBackend:termSet(x1, y, "|", C.accent, C.panel)
+                TermBackend:termSet(x2, y, "|", C.accent, C.panel)
             end
-            TermBackend:termSet(x1, y1, "┌", C.accent, C.panel)
-            TermBackend:termSet(x2, y1, "┐", C.accent, C.panel)
-            TermBackend:termSet(x1, y2, "└", C.accent, C.panel)
-            TermBackend:termSet(x2, y2, "┘", C.accent, C.panel)
+            TermBackend:termSet(x1, y1, "+", C.accent, C.panel)
+            TermBackend:termSet(x2, y1, "+", C.accent, C.panel)
+            TermBackend:termSet(x1, y2, "+", C.accent, C.panel)
+            TermBackend:termSet(x2, y2, "+", C.accent, C.panel)
         end
     end
     -- Меню быстрой раскладки окна в termBackend
@@ -15934,10 +16977,16 @@ renderTermFrame = function()
     if state.runOpen and (currentRenderRole or "primary") == "primary" then
         renderTermRun(tw, th, put, zone, clip, C)
     end
+    -- Системные toast-уведомления (Chess и др.) — поверх всего, кликабельны в termBackend/Pocket
+    if #getNotifications() > 0 then
+        renderTermNotifications(tw, th, put, zone, clip, C)
+    end
     TermBackend:present()
 end
 
 
+pcall(tickBootSpinner)
+pcall(bootFinishWait)
 -- 9. Главный цикл событий
 if not isTermBridge then
     term.clear()
@@ -15946,6 +16995,7 @@ if not isTermBridge then
     print("Modems detected: " .. tostring(#attachedModems))
 end
 Modules.refresh()
+if type(Chess) == "table" and type(Chess.ensure) == "function" then pcall(Chess.ensure) end
 syncRedstoneGate()
 state.lastUserActivity = os.clock()
 tickRenderSleep(os.clock())
@@ -16110,6 +17160,8 @@ function handleMouseWheel(dir, cx, cy)
     elseif winId == "player" and type(PixelPlayer) == "table" and PixelPlayer.isApp(winId) then
         PixelPlayer.onWheel(dir)
         return true
+    elseif winId == "asksis" and type(Asksis) == "table" and type(Asksis.onWheel) == "function" then
+        if Asksis.onWheel(dir) then return true end
     end
     return false
 end
@@ -16197,7 +17249,7 @@ local function pollAnyGpuEvent()
             end
         end
     end
-    if isTermBridge and InputAdapter and InputAdapter:hasEvents() then
+    if InputAdapter and InputAdapter:hasEvents() then
         local ev, p1, p2, p3, evDisplay = InputAdapter:poll()
         return ev, p1, p2, p3, evDisplay
     end
@@ -16259,6 +17311,9 @@ while true do
             local wsy = rawSy and (rawSy + vy - pvy) or nil
             if handleMouseWheel(dir, wsx, wsy) then needRedraw = true end
         elseif evType == "mouse_up" or evType == "mouse_release" then
+            if state.activeWin and type(Asksis) == "table" and Asksis.isApp(state.activeWin) and type(Asksis.onPointerDrag) == "function" then
+                pcall(Asksis.onPointerDrag, "up", gx, gy)
+            end
             local wasDrag = state.drag ~= nil
             if state.launcherScrollDrag then
                 state.launcherScrollDrag = nil
@@ -16289,6 +17344,9 @@ while true do
             if wasDrag then scopedRedraw = true end
         elseif gx and gy then
             if evType == "mouse_drag" then
+                if state.activeWin and type(Asksis) == "table" and Asksis.isApp(state.activeWin) and type(Asksis.onPointerDrag) == "function" then
+                    if Asksis.onPointerDrag("drag", gx, gy) then needRedraw = true; scopedRedraw = true end
+                end
                 -- DirectGPU 1.0.25 шлёт mouse_drag каждый тик, пока кнопка зажата,
                 -- а mouse_up для экранов не присылает вовсе — окончание перетаскивания
                 -- определяем по паузе в событиях drag (см. авто-завершение ниже).
@@ -16684,11 +17742,27 @@ while true do
     if type(PixelPlayer) == "table" and type(PixelPlayer.tick) == "function" then
         pcall(PixelPlayer.tick, os.clock())
     end
+    -- Asksis: браузер, сеть/кэш, фоновое аудио/видео, Dino (время строго os.epoch("utc"))
+    if type(Asksis) == "table" and type(Asksis.tick) == "function" then
+        local okAs, asChanged = pcall(Asksis.tick, os.epoch("utc"))
+        if okAs and asChanged then needRedraw = true end
+    end
     -- Фоновый аудиоплеер Audio: неблокирующий стрим .dfpwm на все Speaker
     if type(AudioApp) == "table" and type(AudioApp.tick) == "function" then
         local okAT, audChanged = pcall(AudioApp.tick, os.clock())
         if okAT and audChanged then needRedraw = true end
     end
+    -- Chess: фоновый сервис лобби (rednet), часы партий (os.epoch), AxisFish (корутина), ретрансмиссия
+    if type(Chess) == "table" and type(Chess.tick) == "function" then
+        local okCh, chChanged = pcall(Chess.tick)
+        if okCh and chChanged then needRedraw = true end
+    end
+    -- Axion: падение блоков и таймеры строго по os.epoch("utc")
+    if type(Axion) == "table" and type(Axion.tick) == "function" then
+        local okAx, axChanged = pcall(Axion.tick, os.epoch("utc"))
+        if okAx and axChanged then needRedraw = true end
+    end
+    if tickNotifications(nowClock) then needRedraw = true end
 
     if needRedraw and renderEnabled ~= false then
         if not scopedRedraw then
@@ -16697,23 +17771,42 @@ while true do
         renderFrame()
     end
 
-    local tick = os.startTimer(0.05)
+    -- Пока AxisFish думает в корутине — будим главный цикл чаще (20 мс), чтобы UI и часы не замирали
+    local tickDelay = 0.05
+    if type(Chess) == "table" and type(Chess.needsFastTick) == "function" then
+        local okFT, fastTick = pcall(Chess.needsFastTick)
+        if okFT and fastTick == true then tickDelay = 0.02 end
+    end
+    local tick = os.startTimer(tickDelay)
     while true do
         local event, p1, p2, p3, p4, p5 = os.pullEvent()
         if event ~= "timer" and event ~= "speaker_audio_empty" and event ~= "peripheral" and event ~= "peripheral_detach"
             and event ~= "rednet_message" and event ~= "modem_message" and event ~= "http_success" and event ~= "http_failure"
-            and event ~= "http_check" and event ~= "websocket_message" and event ~= "websocket_closed" and event ~= "disk" and event ~= "disk_eject"
+            and event ~= "http_check" and event ~= "websocket_message" and event ~= "websocket_closed" and event ~= "websocket_success" and event ~= "websocket_failure" and event ~= "disk" and event ~= "disk_eject"
             and event ~= "redstone" and event ~= "chat" and event ~= "terminate" and event ~= "shutdown" and event ~= "timer" then
             if noteUserActivity() then
                 state._wakeRenderAfterInput = true
             end
         end
-        if event == "timer" and type(state.playerApp) == "table" and state.playerApp.timerId == p1
+        local handledRedstoneTimer = false
+        if event == "timer" and type(RedstoneState) == "table" and type(RedstoneState.onTimer) == "function" then
+            local okRST, isRST = pcall(RedstoneState.onTimer, p1)
+            handledRedstoneTimer = okRST and isRST == true
+        end
+        if handledRedstoneTimer then
+            -- Debounce-сохранение Redstone Persistence выполнено; продолжаем ждать основной тик.
+        elseif event == "timer" and type(Axion) == "table" and type(Axion.onTimer) == "function" and Axion.onTimer(p1) then
+            if state.activeWin == "axion" then redrawAfterEvent() end
+        elseif event == "timer" and type(state.playerApp) == "table" and state.playerApp.timerId == p1
             and type(PixelPlayer) == "table" and type(PixelPlayer.onTimerEvent) == "function" then
             pcall(PixelPlayer.onTimerEvent, p1)
         elseif event == "timer" and p1 == tick then
             break
         elseif event == "terminate" or event == "shutdown" then
+            if type(RedstoneState) == "table" and type(RedstoneState.saveNow) == "function" then
+                pcall(RedstoneState.saveNow, false)
+            end
+            if type(Axion) == "table" and type(Axion.onClose) == "function" then pcall(Axion.onClose) end
             pcall(cleanupAllDisplays)
             state._terminate = true
             break
@@ -16722,10 +17815,14 @@ while true do
         elseif isTermBridge and (event == "mouse_click" or event == "mouse_up" or event == "mouse_drag" or event == "mouse_scroll" or event == "monitor_touch") then
             InputAdapter:pushTermEvent(event, p1, p2, p3)
             break
-        elseif event == "websocket_message" or event == "websocket_closed" then
+        elseif event == "websocket_message" or event == "websocket_closed" or event == "websocket_success" or event == "websocket_failure" then
             if player then
                 local okEv, changed = pcall(player.handleEvent, event, p1, p2)
                 if okEv and changed and state.activeWin == "video" then redrawAfterEvent() end
+            end
+            if type(Asksis) == "table" and type(Asksis.onWebsocket) == "function" then
+                local okAsW, asW = pcall(Asksis.onWebsocket, event, p1, p2)
+                if okAsW and asW and state.activeWin == "asksis" then redrawAfterEvent() end
             end
         elseif event == "speaker_audio_empty" then
             if MediaPlayer and MediaPlayer.onEvent then
@@ -16741,6 +17838,7 @@ while true do
             refreshModems()
             Modules.refresh()
             if type(Minions) == "table" and type(Minions.openModems) == "function" then pcall(Minions.openModems) end
+            if type(Chess) == "table" and type(Chess.onPeripheral) == "function" then pcall(Chess.onPeripheral) end
             if MediaPlayer and MediaPlayer.scanPeripherals then pcall(MediaPlayer.scanPeripherals) end
             if type(invalidateDisplayCache) == "function" then pcall(invalidateDisplayCache) end
             if type(refreshScreens) == "function" then pcall(refreshScreens) end
@@ -16788,6 +17886,16 @@ while true do
                 local okRM, chRM = pcall(Minions.onMessage, p1, p2, p3)
                 minChanged = okRM and chRM == true
             end
+            local chessChanged = false
+            if type(Chess) == "table" and type(Chess.onRednet) == "function" then
+                local okChessMsg, chChessMsg = pcall(Chess.onRednet, p1, p2, p3)
+                chessChanged = okChessMsg and chChessMsg == true
+            end
+            local asksisRednet = false
+            if type(Asksis) == "table" and type(Asksis.onRednet) == "function" then
+                local okAR, chAR = pcall(Asksis.onRednet, p1, p2, p3)
+                asksisRednet = okAR and chAR == true
+            end
             local renderCmd = handleRenderRemoteMessage(p1, p2, p3)
             if renderCmd then
                 if state.renderWakePending then
@@ -16799,6 +17907,11 @@ while true do
                 end
             end
             if minChanged and state.activeWin == "minions" then redrawAfterEvent() end
+            if asksisRednet and state.activeWin == "asksis" then redrawAfterEvent() end
+            if chessChanged then
+                markScreenDirty("all")
+                redrawAfterEvent()
+            end
         elseif event == "chat" then
             -- Входящие сообщения Minecraft от chatBox (Advanced Peripherals)
             if axisChat.fromChatBox and axisChat.fromChatBox(p1, p2, p3, p4, p5) then
@@ -16820,13 +17933,28 @@ while true do
                     if state.activeWin == "video" then redrawAfterEvent() end
                 end
             end
+            if not handledHttp and type(Chess) == "table" and type(Chess.onHttp) == "function" then
+                local okChH, chH = pcall(Chess.onHttp, event, p1, p2, p3)
+                if okChH and chH == true then
+                    handledHttp = true
+                    markScreenDirty("all")
+                    redrawAfterEvent()
+                end
+            end
+            if not handledHttp and type(Asksis) == "table" and type(Asksis.onHttp) == "function" then
+                local okAH, chAH = pcall(Asksis.onHttp, event, p1, p2, p3)
+                if okAH and chAH == true then
+                    handledHttp = true
+                    if state.activeWin == "asksis" then redrawAfterEvent() end
+                end
+            end
             if not handledHttp and (event == "http_success" or event == "http_failure") then
                 local failed = (event == "http_failure")
                 local handle = failed and p3 or p2
                 if axisChat.response(p1, handle, failed) and state.activeWin == "chat" then redrawAfterEvent() end
             end
         elseif event == "paste" then
-            if pasteIntoActive(tostring(p1)) then redrawAfterEvent() end
+            if axisHandlePasteEvent(tostring(p1)) then redrawAfterEvent() end
         elseif event == "char" then
             if typeTextIntoActive(tostring(p1)) then redrawAfterEvent() end
         elseif event == "key" then
@@ -16863,3 +17991,9 @@ while true do
     end
     if state._terminate then break end
 end
+
+-- Штатный выход в shell / завершение главного цикла ОС: сохраняем состояние редстоуна и Axion.
+if type(RedstoneState) == "table" and type(RedstoneState.saveNow) == "function" then
+    pcall(RedstoneState.saveNow, false)
+end
+if type(Axion) == "table" and type(Axion.onClose) == "function" then pcall(Axion.onClose) end

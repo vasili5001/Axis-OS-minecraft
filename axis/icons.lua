@@ -11,9 +11,10 @@ I.TERM = {
     files = "[F]", folder = "/", trash = "X", player = "(P)", search = "?",
     net = "wifi", battery = "BAT", printer = "PRN", play = ">", pause = "||", stop = "[]",
     prev = "<<", next = ">>", loop = "L", playpause = ">/||", speaker = "SPK",
-    volume = "VOL", check = "OK", keyboard = "KB", plus = "+", power = "PWR", close = "X",
+    volume = "VOL", check = "OK", keyboard = "KB", plus = "+", power = "PWR",
     layout_left = "[L]", layout_right = "[R]", layout_tl = "[1]", layout_tr = "[2]",
     layout_bl = "[3]", layout_br = "[4]", layout_full = "[F]", layout_half_l = "L", layout_half_r = "R",
+    chess = "(K)", asksis = "(A)", axion = "(X)",
     fallback = "[?]",
 }
 
@@ -56,6 +57,25 @@ local SPRITES = {
     headphones = { "  XXXX  ", " X    X ", "X      X", "X      X", "X X  X X", "X X  X X", "XXX  XXX", "        " },
     volume = { "   X    ", "  XX    ", " XXX  X ", "XXXX X  ", "XXXX X  ", " XXX  X ", "  XX    ", "   X    " },
     speaker = { "   X    ", "  XXX   ", " XXXXX  ", "XXXXXXX ", "XXXXXXX ", " XXXXX  ", "  XXX   ", "   X    " },
+    play = { " XX     ", " XXXX   ", " XXXXXX ", " XXXXXXX", " XXXXXXX", " XXXXXX ", " XXXX   ", " XX     " },
+    pause = { "        ", " XXX XXX", " XXX XXX", " XXX XXX", " XXX XXX", " XXX XXX", " XXX XXX", "        " },
+    stop = { "        ", " XXXXXX ", " XXXXXX ", " XXXXXX ", " XXXXXX ", " XXXXXX ", " XXXXXX ", "        " },
+    prev = { "    X   ", "   XX   ", "  XXX X ", " XXXX X ", " XXXX X ", "  XXX X ", "   XX   ", "    X   " },
+    next = { "   X    ", "   XX   ", " X XXX  ", " X XXXX ", " X XXXX ", " X XXX  ", "   XX   ", "   X    " },
+    loop = { "  XXXX  ", " XX  XX ", "XX    XX", "X X  X X", "X X  X X", "XX    XX", " XX  XX ", "  XXXX  " },
+    layout_left = { "XXXX    ", "XXXX    ", "XXXX    ", "XXXX    ", "XXXX    ", "XXXX    ", "XXXX    ", "XXXX    " },
+    layout_right = { "    XXXX", "    XXXX", "    XXXX", "    XXXX", "    XXXX", "    XXXX", "    XXXX", "    XXXX" },
+    layout_tl = { "XXXX    ", "XXXX    ", "XXXX    ", "XXXX    ", "        ", "        ", "        ", "        " },
+    layout_tr = { "    XXXX", "    XXXX", "    XXXX", "    XXXX", "        ", "        ", "        ", "        " },
+    layout_bl = { "        ", "        ", "        ", "        ", "XXXX    ", "XXXX    ", "XXXX    ", "XXXX    " },
+    layout_br = { "        ", "        ", "        ", "        ", "    XXXX", "    XXXX", "    XXXX", "    XXXX" },
+    layout_full = { "XXXXXXXX", "X      X", "X      X", "X      X", "X      X", "X      X", "X      X", "XXXXXXXX" },
+    -- Asksis: компас/глобус (кольцо + стрелка-компас в фирменном оранжевом)
+    asksis = { "  XXXX  ", " XX  XX ", "XX  X XX", "X   XXX ", "X  X X X", "XX  X  X", " XX  XX ", "  XXXX  " },
+    -- Chess: силуэт коня (единый пиксельный стиль 8x8 для меню «Пуск», дока и ярлыков)
+    chess = { "  XXXX  ", " XXXXXX ", " XXX  XX", " XX  XXX", " X  XXX ", " XXXXXX ", "XXXXXXXX", "XXXXXXXX" },
+    -- Axion: падающие квадратные блоки (8x8 пиксельный стиль)
+    axion = { "        ", " XXX    ", " XXX    ", "     XX ", "     XX ", "  XX    ", "  XXXX  ", "  XXXX  " },
 }
 
 function I.hasSprite(name) return SPRITES[tostring(name or '')] ~= nil end

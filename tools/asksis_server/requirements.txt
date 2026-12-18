@@ -1,0 +1,7 @@
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+yt-dlp>=2024.8.6
+beautifulsoup4>=4.12
+lxml>=5.0
+# ffmpeg (системный пакет с поддержкой dfpwm и libx264) — см. Dockerfile / README.md

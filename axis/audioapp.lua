@@ -51,23 +51,25 @@ function A.getSpeakers()
         if ok and type(items) == "table" then
             for _, p in ipairs(items) do
                 local isSpk = (type(Modules.hasType) == "function" and Modules.hasType(p, "speaker"))
+                    or (type(Modules.hasTypePart) == "function" and Modules.hasTypePart(p, "speaker"))
                     or (p.methods and (p.methods.playAudio or p.methods.playSound or p.methods.playNote))
-                if isSpk and p.name then
+                local hasPlayAudio = (type(Modules.hasType) == "function" and Modules.hasType(p, "speaker"))
+                    or (p.methods and p.methods.playAudio)
+                if isSpk and hasPlayAudio and p.name then
                     local obj = wrapPeripheral(p.name)
-                    if obj and type(obj.playAudio) ~= "function" and type(obj.playSound) == "function" then
-                        -- speaker без playAudio не подходит для DFPWM-стрима
-                        obj = nil
-                    end
-                    if obj then add(p.name, obj) end
+                    if obj and type(obj.playAudio) == "function" then add(p.name, obj) end
                 end
             end
         end
     end
-    if type(peripheral) == "table" and type(peripheral.find) == "function" then
+    if #out == 0 and type(peripheral) == "table" and type(peripheral.find) == "function" then
         local ok, obj = pcall(peripheral.find, "speaker")
         if ok and type(obj) == "table" then add("__find_speaker", obj) end
     end
-    if type(out) == "table" and #out == 0 and type(_G) == "table" and type(_G.TEST) == "table" and type(_G.TEST.speakerObj) == "table" then
+    if #out == 0 and type(speaker) == "table" and type(speaker.playAudio) == "function" then
+        add("__direct_speaker", speaker)
+    end
+    if #out == 0 and type(_G) == "table" and type(_G.TEST) == "table" and type(_G.TEST.speakerObj) == "table" then
         add("__test_speaker", _G.TEST.speakerObj)
     end
     local a = type(state) == "table" and state.audioApp or nil

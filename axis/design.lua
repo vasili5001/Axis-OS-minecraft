@@ -184,6 +184,12 @@ D.texts = {
         player_audio = "Звук: %s",
         player_audio_on = "DFPWM",
         player_audio_off = "нет",
+        player_no_speaker = "нет динамика",
+        player_raw_tag = "[RAW]",
+        player_raw_hint = "Run auto_decoder",
+        player_raw_desc = "Запустите tools/auto_decoder/start_decoder.bat",
+        player_audio_only = "Аудиодорожка (.dfpwm)",
+        player_audio_open = "Нажмите Play — откроется Audio",
         player_error = "Ошибка .axv: %s",
         player_frame = "Кадр %d / %d",
         player_volume = "Громкость: %d%%",
@@ -827,6 +833,12 @@ D.texts = {
         player_audio = "Audio: %s",
         player_audio_on = "DFPWM",
         player_audio_off = "none",
+        player_no_speaker = "no speaker",
+        player_raw_tag = "[RAW]",
+        player_raw_hint = "Run auto_decoder",
+        player_raw_desc = "Start tools/auto_decoder/start_decoder.bat",
+        player_audio_only = "Audio track (.dfpwm)",
+        player_audio_open = "Press Play to open in Audio",
         player_error = "AXV error: %s",
         player_frame = "Frame %d / %d",
         player_volume = "Volume: %d%%",
@@ -1320,6 +1332,8 @@ D.appNames = {
     vista = { ru = "Vista", en = "Vista" },
     minions = { ru = "Миньоны", en = "Minions" },
     store = { ru = "Магазин", en = "Store" },
+    chess = { ru = "Шахматы", en = "Chess" },
+    axion = { ru = "Аксион", en = "Axion" },
     media = { ru = "Медиаплеер", en = "Media Player" },
 }
 
@@ -1350,6 +1364,8 @@ D.appShortNames = {
     vista = { ru = "Vista", en = "Vista" },
     minions = { ru = "Миньоны", en = "Minions" },
     store = { ru = "Магазин", en = "Store" },
+    chess = { ru = "Шахм", en = "Chess" },
+    axion = { ru = "Аксион", en = "Axion" },
     media = { ru = "Медиа", en = "Media" },
 }
 

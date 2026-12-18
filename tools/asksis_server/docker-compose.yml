@@ -1,0 +1,16 @@
+services:
+  asksis:
+    build: .
+    container_name: asksis-server
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/app/data
+      - ./catalog:/app/catalog
+    # Для HTTPS/WSS поставьте reverse proxy (Caddy / nginx / Cloudflare Tunnel) перед 127.0.0.1:8080
+
+  # Обновление yt-dlp по cron (раз в сутки) — можно запускать и на хосте:
+  #   0 4 * * * docker compose exec -T asksis pip install -U yt-dlp
+  # Или обновляйте образ: docker compose build --pull && docker compose up -d

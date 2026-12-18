@@ -48,6 +48,44 @@ local function trim(s)
     return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
+-- Сырые форматы, которые конвертирует внешний tools/auto_decoder (показываются с пометкой [RAW])
+PP.RAW_EXTS = {
+    mp4 = true, mov = true, mkv = true, avi = true, webm = true, gif = true,
+    mp3 = true, wav = true, ogg = true, flac = true, m4a = true,
+}
+
+local function fileExt(name)
+    return tostring(name or ""):lower():match("%.([%w]+)$")
+end
+
+-- Служебные файлы (.git, .gitignore, *.tmp и т.п.) в списке /media не показываем
+local function isServiceFile(name)
+    name = tostring(name or "")
+    if name == "" or name:sub(1, 1) == "." then return true end
+    local low = name:lower()
+    if low:match("%.tmp$") or low:match("%.part$") then return true end
+    if low == "thumbs.db" or low == "desktop.ini" then return true end
+    return false
+end
+
+local function ulen(s)
+    if type(utf8Len) == "function" then return utf8Len(tostring(s or "")) end
+    local n = 0
+    for _ in tostring(s or ""):gmatch("[%z\1-\127\194-\244][\128-\191]*") do n = n + 1 end
+    return n
+end
+
+local function uclip(s, w)
+    s = tostring(s or "")
+    w = math.max(0, math.floor(tonumber(w) or 0))
+    if ulen(s) <= w then return s end
+    if type(utf8Sub) == "function" then
+        if w <= 1 then return utf8Sub(s, 1, w) end
+        return utf8Sub(s, 1, w - 1) .. "~"
+    end
+    return s:sub(1, math.max(0, w - 1)) .. "~"
+end
+
 local function colorRGB(idx)
     local c = PP.COLORS[clampInt(idx, 0, 15) + 1] or PP.COLORS[1]
     return c[1], c[2], c[3]
@@ -83,6 +121,8 @@ function PP.ensureState()
             timerId = nil,
             hasAudioFile = false,
             audioPath = nil,
+            kind = "none", -- none | axv | dfpwm (аудио без пары) | raw (ждёт auto_decoder)
+            rawExt = nil,
             audio = {},
             cache = {},
             forceFull = true,
@@ -230,12 +270,28 @@ local function openReaderAtStart(path)
     return f, meta
 end
 
+-- Автоподключение аудио: <имя>.axv -> <имя>.dfpwm в той же папке (/media)
 local function findAudioPath(path)
     if type(path) ~= "string" or path == "" then return nil end
     local base = path:gsub("%.[Aa][Xx][Vv]$", "")
     local cand = base .. ".dfpwm"
     local ok, exists = pcall(fs.exists, cand)
     if ok and exists then return cand end
+    -- Регистронезависимый запасной поиск (например, Clip.DFPWM)
+    local dir, fname = base:match("^(.*)/([^/]+)$")
+    if not dir then dir, fname = "", base end
+    local listDir = (dir ~= "") and dir or "."
+    local okL, list = pcall(fs.list, listDir)
+    if okL and type(list) == "table" then
+        local want = (fname .. ".dfpwm"):lower()
+        for _, n in ipairs(list) do
+            if tostring(n):lower() == want then
+                local p = (dir ~= "") and (dir .. "/" .. tostring(n)) or tostring(n)
+                local okE, e = pcall(fs.exists, p)
+                if okE and e then return p end
+            end
+        end
+    end
     return nil
 end
 
@@ -369,11 +425,11 @@ function PP.scanFiles()
         pcall(fs.makeDir, PP.DIR)
         ok, list = pcall(fs.list, PP.DIR)
     end
-    local files = {}
+    local files, axvBases, dfpwmItems, rawItems = {}, {}, {}, {}
     if ok and type(list) == "table" then
         for _, rawName in ipairs(list) do
             local name = tostring(rawName)
-            if name:lower():match("%.axv$") then
+            if not isServiceFile(name) then
                 local path = PP.DIR .. "/" .. name
                 local isdir = false
                 if type(fs.isDir) == "function" then
@@ -381,17 +437,39 @@ function PP.scanFiles()
                     isdir = okD and d == true
                 end
                 if not isdir then
+                    local low = name:lower()
                     local size = 0
                     if type(fs.getSize) == "function" then
                         local okS, s = pcall(fs.getSize, path)
                         if okS then size = tonumber(s) or 0 end
                     end
-                    files[#files + 1] = { name = name, path = path, size = size }
+                    if low:match("%.axv$") then
+                        axvBases[low:gsub("%.axv$", "")] = true
+                        files[#files + 1] = { name = name, path = path, size = size, kind = "axv" }
+                    elseif low:match("%.dfpwm$") then
+                        dfpwmItems[#dfpwmItems + 1] = { name = name, path = path, size = size, kind = "dfpwm", base = low:gsub("%.dfpwm$", "") }
+                    else
+                        local ext = low:match("%.([%w]+)$")
+                        if ext and PP.RAW_EXTS[ext] then
+                            rawItems[#rawItems + 1] = { name = name, path = path, size = size, kind = "raw", ext = ext }
+                        end
+                    end
                 end
             end
         end
     end
-    table.sort(files, function(a, b) return tostring(a.name):lower() < tostring(b.name):lower() end)
+    -- Парный .dfpwm (к существующему .axv) не дублируем в списке: он подключается автоматически
+    for _, it in ipairs(dfpwmItems) do
+        if not axvBases[it.base] then files[#files + 1] = it end
+    end
+    -- Сырые форматы не скрываем: [RAW] + подсказка Run auto_decoder
+    for _, it in ipairs(rawItems) do files[#files + 1] = it end
+    local kindOrder = { axv = 1, dfpwm = 2, raw = 3 }
+    table.sort(files, function(a, b)
+        local ka, kb = kindOrder[a.kind] or 9, kindOrder[b.kind] or 9
+        if ka ~= kb then return ka < kb end
+        return tostring(a.name):lower() < tostring(b.name):lower()
+    end)
     pa.files = files
     pa.sel = clampInt(pa.sel or 1, 1, math.max(1, #files))
     if oldPath then
@@ -418,6 +496,32 @@ function PP.openFileByPath(path)
     pa.audioPath = nil
     pa.hasAudioFile = false
     pa.audio = {}
+    local lowPath = tostring(path):lower()
+    local ext = fileExt(path)
+    pa.kind = "axv"
+    pa.rawExt = nil
+    if lowPath:match("%.dfpwm$") then
+        -- Аудио без пары .axv: воспроизводится через приложение Audio
+        pa.kind = "dfpwm"
+        pa.path = path
+        pa.name = (type(fs.getName) == "function" and select(2, pcall(fs.getName, path))) or path:match("([^/]+)$") or path
+        pa.status = "stopped"
+        pa.message = Design.t("player_audio_open")
+        pa.sourceW, pa.sourceH, pa.fps = 0, 0, 10
+        pa.cache = {}
+        return true
+    elseif ext and PP.RAW_EXTS[ext] then
+        -- Сырой формат (ещё не сконвертирован auto_decoder): не роняем плеер, показываем [RAW]
+        pa.kind = "raw"
+        pa.rawExt = ext
+        pa.path = path
+        pa.name = (type(fs.getName) == "function" and select(2, pcall(fs.getName, path))) or path:match("([^/]+)$") or path
+        pa.status = "stopped"
+        pa.message = Design.t("player_raw_hint")
+        pa.sourceW, pa.sourceH, pa.fps = 0, 0, 10
+        pa.cache = {}
+        return true
+    end
     local f, metaOrErr = openReaderAtStart(path)
     if not f then
         pa.status = "error"
@@ -541,14 +645,44 @@ function PP.seekFraction(frac)
     return PP.seekToFrame(idx)
 end
 
+-- .dfpwm без пары .axv: открыть дорожку в приложении Audio и запустить воспроизведение
+function PP.openInAudioApp(path)
+    if type(path) ~= "string" or path == "" then return false end
+    local pa = PP.ensureState()
+    if pa then
+        pa.message = Design.t("player_audio_open")
+        pa.error = ""
+    end
+    if type(openApp) == "function" then pcall(openApp, "audio") end
+    if type(AudioApp) == "table" then
+        if type(AudioApp.scanFiles) == "function" then pcall(AudioApp.scanFiles) end
+        if type(AudioApp.openTrack) == "function" then pcall(AudioApp.openTrack, path, true) end
+    end
+    return true
+end
+
 function PP.play()
     local pa = PP.ensureState()
     if not pa then return false end
     if pa.status == "playing" then return true end
     if #pa.files == 0 then PP.scanFiles() end
+    if pa.kind == "dfpwm" and pa.path then
+        return PP.openInAudioApp(pa.path)
+    end
+    if pa.kind == "raw" then
+        pa.error = ""
+        pa.message = Design.t("player_raw_hint")
+        return false
+    end
     if not pa.path or (not pa.frame and pa.status ~= "error") then
         if #pa.files == 0 then return false end
         if not PP.openFileByPath(pa.files[clampInt(pa.sel or 1, 1, #pa.files)].path) then return false end
+        if pa.kind == "dfpwm" and pa.path then return PP.openInAudioApp(pa.path) end
+        if pa.kind == "raw" then
+            pa.error = ""
+            pa.message = Design.t("player_raw_hint")
+            return false
+        end
     end
     if pa.status == "error" and not pa.frame then
         if pa.path and not PP.openFileByPath(pa.path) then return false end
@@ -643,6 +777,7 @@ function PP.onOpen()
         pa.sourceW, pa.sourceH, pa.fps = 0, 0, 10
         pa.status, pa.error, pa.message = "idle", "", ""
         pa.audioPath, pa.hasAudioFile, pa.audio = nil, false, {}
+        pa.kind, pa.rawExt = "none", nil
         pa.cache = {}
         pa.forceFull = true
         return
@@ -653,9 +788,11 @@ function PP.onOpen()
             local ok, e = pcall(fs.exists, pa.path)
             exists = ok and e == true
         end
-        if not exists or not pa.frame then
+        if not exists or not pa.path then
             PP.openFileByPath(pa.files[clampInt(pa.sel or 1, 1, #pa.files)].path)
-        elseif not pa.reader then
+        elseif pa.kind == "axv" and not pa.frame then
+            PP.openFileByPath(pa.path)
+        elseif pa.kind == "axv" and not pa.reader then
             PP.seekToFrame(pa.frameIndex or 0)
         end
     end
@@ -882,8 +1019,10 @@ function PP.render(th, cx, cy, cw, ch)
             local active = (idx == sel)
             drawBox(sideX, ry, sideW, rowH - sp(2), sp(3), active and th.card or th.bg, true)
             drawBox(sideX, ry, sideW, rowH - sp(2), sp(3), active and th.accent or th.line, false)
-            drawLabel(clipTextToWidth(tostring(item.name), sideW - sp(6), 7), sideX + sp(3), ry + sp(3),
-                active and th.fg or th.muted, 7, active and "bold" or nil)
+            local tag = (item.kind == "raw" and "[RAW] ") or ((item.kind == "dfpwm") and "[AUD] ") or ""
+            local nameCol = active and th.fg or ((item.kind == "raw") and th.accent or th.muted)
+            drawLabel(clipTextToWidth(tag .. tostring(item.name), sideW - sp(6), 7), sideX + sp(3), ry + sp(3),
+                nameCol, 7, active and "bold" or nil)
             local idxRef = idx
             addZone(sideX, ry, sideW, rowH - sp(2), function() PP.selectIndex(idxRef) end)
         end
@@ -919,6 +1058,20 @@ function PP.render(th, cx, cy, cw, ch)
         }
         pa.cache[key] = currentEntry
         pa.forceFull = false
+    elseif pa.kind == "raw" then
+        local cx = previewX + previewW / 2
+        local midY = previewY + math.floor(previewH / 2)
+        drawCenteredLabel(clipTextToWidth(Design.t("player_raw_tag") .. " " .. tostring(pa.name or ""), previewW - sp(16), 11, "bold"),
+            cx, midY - sp(16), th.accent, 11, "bold")
+        drawCenteredLabel(clipTextToWidth(Design.t("player_raw_hint"), previewW - sp(16), 9), cx, midY - sp(2), th.fg, 9, "bold")
+        drawCenteredLabel(clipTextToWidth(Design.t("player_raw_desc"), previewW - sp(16), 7), cx, midY + sp(12), th.muted, 7)
+    elseif pa.kind == "dfpwm" then
+        local cx = previewX + previewW / 2
+        local midY = previewY + math.floor(previewH / 2)
+        drawCenteredLabel(clipTextToWidth(Design.t("player_audio_only"), previewW - sp(16), 11, "bold"),
+            cx, midY - sp(14), th.accent, 11, "bold")
+        drawCenteredLabel(clipTextToWidth(tostring(pa.name or ""), previewW - sp(16), 8), cx, midY, th.fg, 8)
+        drawCenteredLabel(clipTextToWidth(Design.t("player_audio_open"), previewW - sp(16), 7), cx, midY + sp(14), th.muted, 7)
     else
         local msg = pa.error ~= "" and Design.format("player_error", pa.error) or Design.t("player_empty")
         drawCenteredLabel(clipTextToWidth(msg, previewW - sp(8), 8), previewX + previewW / 2,
@@ -1014,9 +1167,15 @@ function PP.render(th, cx, cy, cw, ch)
     vx = vx + measureLabelWidth(volTxt, 7) + sp(3)
     smallBtn("+", vx, function() PP.adjustVolume(10) end)
     vx = vx + volBtnW + sp(6)
-    local audioOn = pa.hasAudioFile == true and hasSpeakerNow()
-    local audioTxt = Design.format("player_audio", audioOn and Design.t("player_audio_on") or Design.t("player_audio_off"))
+    local hasAudio = pa.hasAudioFile == true
+    local audioVal = Design.t("player_audio_off")
+    if hasAudio then
+        audioVal = Design.t("player_audio_on")
+        if not hasSpeakerNow() then audioVal = audioVal .. " (" .. Design.t("player_no_speaker") .. ")" end
+    end
+    local audioTxt = Design.format("player_audio", audioVal)
     local statusTxt = pa.error ~= "" and Design.format("player_error", pa.error)
+        or ((pa.kind == "raw" or pa.kind == "dfpwm") and pa.message ~= "" and pa.message)
         or (pa.message ~= "" and pa.message)
         or audioTxt
     local remainW = mainX + mainW - vx
@@ -1072,24 +1231,46 @@ function PP.renderTerm(tw, th, put, zone, clip, C)
             end
         end
     else
-        local msg = pa.error ~= "" and Design.format("player_error", pa.error) or Design.t("player_empty")
-        put(previewX, previewY + math.floor(cellH / 2), clip(msg, cellW), C.muted, C.bg)
+        -- Сообщение центрируем по всей ширине окна (tw-2), а не по ширине превью:
+        -- иначе на узком превью "Select a video" обрезалось до "Select a v~".
+        local mw = math.max(1, tw - 2)
+        local my = previewY + math.floor((cellH - 1) / 2)
+        local function centerLine(row, text, col)
+            if row < previewY or row >= previewY + cellH or row > contentBottom then return end
+            local txt = uclip(text, mw)
+            local mx = math.max(1, math.floor((tw - ulen(txt)) / 2) + 1)
+            put(mx, row, txt, col, C.bg)
+        end
+        if pa.kind == "raw" then
+            -- [RAW] + короткая подсказка всегда целиком, даже на Pocket 26x20
+            centerLine(my - 1, "[RAW] " .. tostring(pa.rawExt or "") .. " " .. tostring(pa.name or ""), C.accent)
+            centerLine(my + 1, Design.t("player_raw_hint"), C.fg)
+            centerLine(my + 2, "tools/auto_decoder", C.muted)
+        elseif pa.kind == "dfpwm" then
+            centerLine(my - 1, "[AUD] " .. tostring(pa.name or ""), C.accent)
+            centerLine(my + 1, "Play -> Audio", C.fg)
+        elseif pa.error ~= "" then
+            centerLine(my, Design.format("player_error", pa.error), C.accent)
+        else
+            centerLine(my, Design.t("player_empty"), C.muted)
+        end
     end
     local ctrlY = previewY + cellH
     if ctrlY > contentBottom then return end
     -- Строка выбора файла
     local fname = pa.name or Design.t("player_no_files")
+    if pa.kind == "raw" then fname = "[RAW] " .. fname elseif pa.kind == "dfpwm" then fname = "[AUD] " .. fname end
     local leftTok, rightTok = "[<]", "[>]"
     put(1, ctrlY, leftTok, C.accent, C.panel)
     zone(1, ctrlY, #leftTok, 1, function() PP.selectRelative(-1) end)
     local nameW = math.max(4, tw - #leftTok - #rightTok - 2)
-    put(#leftTok + 2, ctrlY, clip(fname, nameW), C.fg, C.panel)
+    put(#leftTok + 2, ctrlY, uclip(fname, nameW), C.fg, C.panel)
     put(tw - #rightTok + 1, ctrlY, rightTok, C.accent, C.panel)
     zone(tw - #rightTok + 1, ctrlY, #rightTok, 1, function() PP.selectRelative(1) end)
     if ctrlY + 1 > contentBottom then return end
     -- Кнопки Play/Pause Stop Loop
     local row2 = ctrlY + 1
-    local playTok = (pa.status == "playing") and "[Pause]" or "[Play]"
+    local playTok = (pa.kind == "dfpwm" and "[Audio]") or ((pa.status == "playing") and "[Pause]" or "[Play]")
     local stopTok = "[Stop]"
     local loopTok = (state.playerLoop == true) and "[Loop*]" or "[Loop]"
     put(1, row2, playTok, pa.status == "playing" and C.accent or C.fg, C.card)

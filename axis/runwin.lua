@@ -7,6 +7,7 @@ local APP_ALIASES = {
     settings = "settings", calc = "calculator", photo = "photocraft", music = "music", audio = "audio",
     mixer = "audio", monitor = "monitor", taskmgr = "monitor", player = "player", video = "video",
     camera = "camera", timer = "timer", chat = "chat", redstone = "redstone", notes = "notes", store = "store",
+    chess = "chess", axis_chess = "chess", axischess = "chess",
 }
 
 local function trim(s) return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
@@ -289,7 +290,7 @@ function R.execute(cmd)
             if lowRest == "play" or lowRest == "pause" or lowRest == "stop" or lowRest == "next" or lowRest == "prev" then R.close(); return true end
         end
     elseif tok == "help" then
-        state.runMessage = "apps: player audio files notes settings timer monitor | cmd: reboot sleep render_sleep on/off gpu on/off"
+        state.runMessage = "apps: chess player audio files notes settings timer monitor | cmd: reboot sleep render_sleep on/off gpu on/off"
         return true
     end
 

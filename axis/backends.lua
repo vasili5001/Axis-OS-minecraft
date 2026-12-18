@@ -2,6 +2,21 @@
 -- Единый слой операций: clear/rect/text/blit/icon/present/getSize/getMonitors.
 local B = {}
 
+-- Безопасный ASCII-фильтр для termBackend/Pocket (ISO-8859-1): кириллица -> транслит,
+-- Unicode-символы -> ASCII. GPU-режим этот слой не использует.
+local TermText = nil
+if type(loadAxisModule) == "function" then
+    local ok, m = pcall(loadAxisModule, "core/term_text")
+    if ok and type(m) == "table" then TermText = m end
+end
+if (not TermText or type(TermText.safe) ~= "function") and type(termSafe) == "function" then
+    TermText = { safe = termSafe }
+end
+local function safeText(s)
+    if TermText and type(TermText.safe) == "function" then return TermText.safe(s) end
+    return tostring(s or "")
+end
+
 local function clamp(v, mn, mx) if v < mn then return mn elseif v > mx then return mx else return v end end
 local function utf8Chars(s)
     local out = {}
@@ -206,8 +221,10 @@ function B.newTerm()
         if not s then return end
         x, y = math.floor(tonumber(x) or 0), math.floor(tonumber(y) or 0)
         if x < 1 or x > s.tw or y < 1 or y > s.th then return end
-        local chars = utf8Chars(ch)
-        s.bufCh[y][x] = (chars[1] and chars[1] ~= "" and chars[1]:byte(1) >= 32) and chars[1] or " "
+        local safe = safeText(ch)
+        local c = safe:sub(1, 1)
+        if c == "" or c:byte(1) < 32 then c = " " end
+        s.bufCh[y][x] = c
         if fg ~= nil then s.bufFg[y][x] = tostring(fg) end
         if bg ~= nil then s.bufBg[y][x] = tostring(bg) end
         self.drawCalls = self.drawCalls + 1
@@ -216,6 +233,7 @@ function B.newTerm()
     function T:writeCells(s, x, y, text, fg, bg)
         s = s or self.active
         if not s or y < 1 or y > s.th then return end
+        text = safeText(text)
         local chars = utf8Chars(text)
         for i, ch in ipairs(chars) do
             local tx = math.floor(tonumber(x) or 1) + i - 1
@@ -361,7 +379,7 @@ function B.newTerm()
         local canWrite = type(target.write) == "function"
         local canPos = type(target.setCursorPos) == "function"
         for y = 1, s.th do
-            local text = table.concat(s.bufCh[y])
+            local text = safeText(table.concat(s.bufCh[y]))
             local fg = table.concat(s.bufFg[y])
             local bg = table.concat(s.bufBg[y])
             pcall(canPos and target.setCursorPos or function() end, 1, y)

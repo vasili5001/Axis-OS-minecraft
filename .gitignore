@@ -39,3 +39,38 @@ luac.out
 *.x86_64
 *.hex
 
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Temp files, logs and editor junk
+*.tmp
+*.log
+*~
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Axis OS runtime settings and user data (created on the CC computer)
+*.cfg
+*.dfpwm
+axis/locale.json
+axis/chat_bridge.json
+axis/chat_history.json
+images/player_frame.pcimg
+/downloads/
+/apps/
+/.trash/
+
+# Asksis browser runtime data (created on the CC computer) and server runtime
+/axis/asksis/
+/axis/data/
+/notes/
+/tools/asksis_server/data/
+/tools/asksis_server/catalog/
+/tools/asksis_server/cache/
+/tools/asksis_server/uploads/
+/tools/asksis_server/.env
+/tools/asksis_server/.venv/
